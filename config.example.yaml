@@ -1,0 +1,53 @@
+# Strict schema: unknown keys and invalid values are fatal at startup.
+upstream:
+  type: tcp
+  address: "192.168.1.50:5000"
+  reconnect_delay: 2s
+  command_timeout: 5s
+
+storage:
+  # Use "/data" inside Docker, or a local directory such as "/var/lib/meshcore-proxy" when running natively.
+  dir: "/data"
+  ring_buffer_capacity: 5000
+
+logging:
+  level: "info"   # debug, info, warn, error
+  format: "json"  # json or text
+
+metrics:
+  bind: "0.0.0.0:9091"
+
+listeners:
+  # cursor_group gives each listener an independent read bookmark in cursors.json;
+  # clients connecting to the same listener/cursor_group share one cursor and split messages.
+  # replay_rx_log_on_sync (default: true) replays the correlated 0x88 RX log before offline
+  # messages so reconnecting clients recover full repeater hop paths.
+  # Use "chat" for shared/restricted phones, or "operator"/"admin" (with
+  # allow_private_key_export: false and allow_factory_reset: false) for a primary owner
+  # phone that needs channel or radio management.
+  - name: "phone-chat"
+    role: "chat"
+    bind: "0.0.0.0:5000"
+    cursor_group: "phone"
+    replay_rx_log_on_sync: true
+
+  # Use "operator" for Home Assistant (meshcore-ha): permits contact/time sync and channel updates
+  # while blocking admin-only operations (reboot, private key import/export, factory reset).
+  - name: "home-assistant"
+    role: "operator"
+    bind: "0.0.0.0:5001"
+    cursor_group: "ha"
+    replay_rx_log_on_sync: true
+
+  - name: "metrics-observer"
+    role: "observer"
+    bind: "0.0.0.0:5002"
+    cursor_group: "metrics"
+
+  # In Docker, bind 0.0.0.0 here: docker-compose.yml publishes the port on the host's 127.0.0.1 only.
+  # Running natively, prefer bind: "127.0.0.1:5003".
+  - name: "local-admin"
+    role: "admin"
+    bind: "0.0.0.0:5003"
+    allow_private_key_export: false
+    allow_factory_reset: false

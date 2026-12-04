@@ -1,0 +1,23 @@
+services:
+  meshcore-proxy:
+    # build:
+    #   context: .
+    #   dockerfile: Dockerfile
+    image: ghcr.io/mhutchinson/meshcore-proxy:latest
+    container_name: meshcore-proxy
+    restart: unless-stopped
+    ports:
+      - "5000:5000"
+      - "5001:5001"
+      - "5002:5002"
+      - "127.0.0.1:5003:5003"
+      - "9091:9091"
+    volumes:
+      - ./config.yaml:/etc/meshcore-proxy/config.yaml:ro
+      - meshcore-data:/data
+    environment:
+      - TZ=UTC # e.g. Europe/London, America/New_York
+
+volumes:
+  # Named volume inherits the image's /data ownership (UID 10001), unlike a root-owned host bind mount.
+  meshcore-data:

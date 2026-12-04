@@ -1,0 +1,23 @@
+# Binaries
+bin/
+dist/
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+
+# Test artifacts
+*.test
+*.out
+coverage.txt
+
+# Go cache
+.cache/
+
+# OS and Editor files
+.DS_Store
+.idea/
+.vscode/
+*.swp
+*~

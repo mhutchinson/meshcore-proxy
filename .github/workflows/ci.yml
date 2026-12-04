@@ -1,0 +1,202 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags:
+      - 'v*'
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  test:
+    name: Go (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Path Filter & Short-Circuit Change Detection
+        id: filter
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "skip_all=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          case "${{ github.ref }}" in
+            refs/tags/*)
+              echo "skip_all=false" >> "$GITHUB_OUTPUT"
+              exit 0
+              ;;
+          esac
+
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            BASE="${{ github.event.pull_request.base.sha }}"
+            HEAD="${{ github.event.pull_request.head.sha }}"
+            CHANGED=$(git diff --name-only "$BASE"..."$HEAD" 2>/dev/null || git diff --name-only HEAD~1 HEAD 2>/dev/null || echo "ALL")
+          elif [ "${{ github.event_name }}" = "push" ] && [ -n "${{ github.event.before }}" ] && [ "${{ github.event.before }}" != "0000000000000000000000000000000000000000" ]; then
+            CHANGED=$(git diff --name-only "${{ github.event.before }}" "${{ github.event.after }}" 2>/dev/null || git diff --name-only HEAD~1 HEAD 2>/dev/null || echo "ALL")
+          else
+            CHANGED="ALL"
+          fi
+
+          echo "Changed files:"
+          echo "$CHANGED"
+
+          if [ "$CHANGED" = "ALL" ]; then
+            echo "skip_all=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          NON_DOC_CHANGES=$(echo "$CHANGED" | grep -v -E '^(docs/|.*\.md$|LICENSE|\.gitignore|.*\.png$|.*\.jpg$|.*\.svg$)' || true)
+          if [ -z "$NON_DOC_CHANGES" ]; then
+            echo "Only documentation or metadata files changed. Short-circuiting CI."
+            echo "skip_all=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip_all=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Setup Go
+        if: steps.filter.outputs.skip_all != 'true'
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: 'go.mod'
+          cache: false
+
+      - name: Verify go.mod / go.sum Tidy
+        if: steps.filter.outputs.skip_all != 'true'
+        run: go mod tidy -diff
+
+      - name: Run Go Vet
+        if: steps.filter.outputs.skip_all != 'true'
+        run: go vet -mod=vendor ./...
+
+      - name: Run Go Tests (Race Detector)
+        if: steps.filter.outputs.skip_all != 'true'
+        run: go test -mod=vendor -race -count=1 ./...
+
+      - name: Build Binaries
+        if: steps.filter.outputs.skip_all != 'true'
+        run: go build -mod=vendor ./...
+
+      - name: Run golangci-lint
+        if: steps.filter.outputs.skip_all != 'true' && matrix.os == 'ubuntu-latest'
+        uses: golangci/golangci-lint-action@v9
+        with:
+          version: v2.15.0
+
+  nix:
+    name: Nix Flake Check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Path Filter & Short-Circuit Change Detection
+        id: filter
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "skip_all=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          case "${{ github.ref }}" in
+            refs/tags/*)
+              echo "skip_all=false" >> "$GITHUB_OUTPUT"
+              exit 0
+              ;;
+          esac
+
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            BASE="${{ github.event.pull_request.base.sha }}"
+            HEAD="${{ github.event.pull_request.head.sha }}"
+            CHANGED=$(git diff --name-only "$BASE"..."$HEAD" 2>/dev/null || git diff --name-only HEAD~1 HEAD 2>/dev/null || echo "ALL")
+          elif [ "${{ github.event_name }}" = "push" ] && [ -n "${{ github.event.before }}" ] && [ "${{ github.event.before }}" != "0000000000000000000000000000000000000000" ]; then
+            CHANGED=$(git diff --name-only "${{ github.event.before }}" "${{ github.event.after }}" 2>/dev/null || git diff --name-only HEAD~1 HEAD 2>/dev/null || echo "ALL")
+          else
+            CHANGED="ALL"
+          fi
+
+          if [ "$CHANGED" = "ALL" ]; then
+            echo "skip_all=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          NON_DOC_CHANGES=$(echo "$CHANGED" | grep -v -E '^(docs/|.*\.md$|LICENSE|\.gitignore|.*\.png$|.*\.jpg$|.*\.svg$)' || true)
+          if [ -z "$NON_DOC_CHANGES" ]; then
+            echo "skip_all=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip_all=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install Nix
+        if: steps.filter.outputs.skip_all != 'true'
+        uses: DeterminateSystems/nix-installer-action@main
+
+      - name: Magic Nix Cache
+        if: steps.filter.outputs.skip_all != 'true'
+        uses: DeterminateSystems/magic-nix-cache-action@main
+
+      - name: Run nix flake check
+        if: steps.filter.outputs.skip_all != 'true'
+        run: nix flake check
+
+  docker:
+    name: Docker Build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Path Filter & Short-Circuit Change Detection
+        id: filter
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "skip_all=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          case "${{ github.ref }}" in
+            refs/tags/*)
+              echo "skip_all=false" >> "$GITHUB_OUTPUT"
+              exit 0
+              ;;
+          esac
+
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            BASE="${{ github.event.pull_request.base.sha }}"
+            HEAD="${{ github.event.pull_request.head.sha }}"
+            CHANGED=$(git diff --name-only "$BASE"..."$HEAD" 2>/dev/null || git diff --name-only HEAD~1 HEAD 2>/dev/null || echo "ALL")
+          elif [ "${{ github.event_name }}" = "push" ] && [ -n "${{ github.event.before }}" ] && [ "${{ github.event.before }}" != "0000000000000000000000000000000000000000" ]; then
+            CHANGED=$(git diff --name-only "${{ github.event.before }}" "${{ github.event.after }}" 2>/dev/null || git diff --name-only HEAD~1 HEAD 2>/dev/null || echo "ALL")
+          else
+            CHANGED="ALL"
+          fi
+
+          if [ "$CHANGED" = "ALL" ]; then
+            echo "skip_all=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          NON_DOC_CHANGES=$(echo "$CHANGED" | grep -v -E '^(docs/|.*\.md$|LICENSE|\.gitignore|.*\.png$|.*\.jpg$|.*\.svg$)' || true)
+          if [ -z "$NON_DOC_CHANGES" ]; then
+            echo "skip_all=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip_all=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build Docker Image
+        if: steps.filter.outputs.skip_all != 'true'
+        run: docker build --build-arg VERSION=ci -t meshcore-proxy:ci .
