@@ -259,6 +259,12 @@ func TestRegistryConcurrency(t *testing.T) {
 				reg.IncHarvestedMessage("direct")
 				reg.IncHarvestedMessage("channel")
 				reg.IncAdvertPathQuery(i%2 == 0)
+				reg.IncOutboundEcho("channel")
+				reg.IncOutboundEcho("dm")
+				reg.IncSendAck("routed")
+				reg.IncSendAck("orphaned")
+				reg.IncChannelCacheHit()
+				reg.IncMessageDeduplicated()
 				var b bytes.Buffer
 				_ = reg.WritePrometheus(&b, Snapshot{UpstreamConnected: true})
 			}
@@ -371,5 +377,39 @@ func TestChannelHashMetricsAndReclassification(t *testing.T) {
 	}
 	if strings.Index(out2, `meshcore_harvested_messages_total{type="channel"}`) > strings.Index(out2, `meshcore_harvested_messages_total{type="direct"}`) {
 		t.Errorf("expected type=channel before type=direct")
+	}
+}
+
+func TestMilestone5MetricsExposition(t *testing.T) {
+	reg := NewRegistry()
+	reg.IncOutboundEcho("channel")
+	reg.IncOutboundEcho("channel")
+	reg.IncOutboundEcho("dm")
+	reg.IncOutboundEcho("unknown")
+	reg.IncSendAck("routed")
+	reg.IncSendAck("orphaned")
+	reg.IncSendAck("orphaned")
+	reg.IncChannelCacheHit()
+	reg.IncChannelCacheHit()
+	reg.IncChannelCacheHit()
+	reg.IncMessageDeduplicated()
+
+	var buf bytes.Buffer
+	if err := reg.WritePrometheus(&buf, Snapshot{}); err != nil {
+		t.Fatalf("WritePrometheus failed: %v", err)
+	}
+	out := buf.String()
+	expected := []string{
+		`meshcore_outbound_echoes_total{kind="channel"} 2`,
+		`meshcore_outbound_echoes_total{kind="dm"} 1`,
+		`meshcore_send_acks_total{outcome="routed"} 1`,
+		`meshcore_send_acks_total{outcome="orphaned"} 2`,
+		"meshcore_channel_cache_hits_total 3\n",
+		"meshcore_messages_deduplicated_total 1\n",
+	}
+	for _, want := range expected {
+		if !strings.Contains(out, want) {
+			t.Errorf("expected output to contain %q\nOutput:\n%s", want, out)
+		}
 	}
 }

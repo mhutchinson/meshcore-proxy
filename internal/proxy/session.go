@@ -8,6 +8,7 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"strings"
 	"sync"
 	"time"
 
@@ -36,6 +37,10 @@ type Session struct {
 	allowPrivateKeyExport bool
 	allowFactoryReset     bool
 	replayRXLogOnSync     bool
+	echoOutbound          string
+	deferredCursorAck     bool
+	entryFilter           buffer.EntryFilter
+	pendingAckSeqID       uint64
 	connectedAtSeqID      uint64
 	writeTimeout          time.Duration
 
@@ -62,6 +67,7 @@ func newSession(id uint64, s *Server, conn net.Conn, cfg ListenerConfig, ctx con
 		wt = defaultClientWriteTimeout
 	}
 
+	echoMode := cfg.EffectiveEchoOutbound()
 	return &Session{
 		id:                    id,
 		server:                s,
@@ -72,11 +78,33 @@ func newSession(id uint64, s *Server, conn net.Conn, cfg ListenerConfig, ctx con
 		allowPrivateKeyExport: cfg.AllowPrivateKeyExport,
 		allowFactoryReset:     cfg.AllowFactoryReset,
 		replayRXLogOnSync:     cfg.ShouldReplayRXLogOnSync(),
+		echoOutbound:          echoMode,
+		deferredCursorAck:     cfg.ShouldDeferCursorAck(),
+		entryFilter:           makeEchoFilter(cfg.CursorGroup, echoMode),
 		connectedAtSeqID:      connectedAt,
 		writeTimeout:          wt,
 		pushCh:                make(chan []byte, 64),
 		ctx:                   ctx,
 		cancel:                cancel,
+	}
+}
+
+func makeEchoFilter(cursorGroup, echoOutbound string) buffer.EntryFilter {
+	return func(entry buffer.MessageEntry) bool {
+		if entry.OriginCursorGroup == "" {
+			return true
+		}
+		if entry.OriginCursorGroup == cursorGroup {
+			return false
+		}
+		switch echoOutbound {
+		case EchoOutboundAll:
+			return true
+		case EchoOutboundChannels:
+			return len(entry.Payload) > 0 && entry.Payload[0] != framing.RESP_CODE_CONTACT_MSG_RECV_V3
+		default:
+			return false
+		}
 	}
 }
 
@@ -230,6 +258,20 @@ func (s *Session) serve() {
 		if len(cmd) == 0 {
 			continue
 		}
+		if s.pendingAckSeqID > 0 && s.server.buffer != nil {
+			if err := s.server.buffer.AdvanceCursor(s.cursorGroup, s.pendingAckSeqID); err != nil {
+				slog.Warn("failed to advance deferred cursor",
+					"listener", s.listenerName,
+					"cursor_group", s.cursorGroup,
+					"seq_id", s.pendingAckSeqID,
+					"error", err,
+				)
+				if s.server.metrics != nil {
+					s.server.metrics.IncStorageErrors()
+				}
+			}
+			s.pendingAckSeqID = 0
+		}
 		s.handleCommand(cmd)
 	}
 }
@@ -286,7 +328,7 @@ func (s *Session) handleVirtualized(opcode byte, cmd []byte) {
 		}
 
 		// Post-Handshake Sync Push (1.5.5)
-		if selfInfo[0] == framing.RESP_CODE_SELF_INFO && s.server.buffer != nil && s.server.buffer.HasUnread(s.cursorGroup) {
+		if selfInfo[0] == framing.RESP_CODE_SELF_INFO && s.server.buffer != nil && s.server.buffer.HasUnreadFiltered(s.cursorGroup, s.entryFilter) {
 			_ = s.WriteFrame([]byte{framing.PUSH_CODE_MSG_WAITING})
 		}
 
@@ -295,12 +337,15 @@ func (s *Session) handleVirtualized(opcode byte, cmd []byte) {
 			_ = s.WriteFrame([]byte{framing.RESP_CODE_NO_MORE_MESSAGES})
 			return
 		}
-		_ = s.server.buffer.SyncNextEntry(s.cursorGroup, func(entry buffer.MessageEntry) error {
+		seqID, delivered, err := s.server.buffer.SyncNextEntryFiltered(s.cursorGroup, s.deferredCursorAck, s.entryFilter, func(entry buffer.MessageEntry) error {
 			if s.replayRXLogOnSync && len(entry.RXLogPayload) > 0 && entry.SeqID > 0 && entry.SeqID <= s.connectedAtSeqID {
 				return s.WriteFrames(entry.RXLogPayload, entry.Payload)
 			}
 			return s.WriteFrame(entry.Payload)
 		})
+		if err == nil && delivered && s.deferredCursorAck {
+			s.pendingAckSeqID = seqID
+		}
 
 	case framing.CMD_GET_ADVERT_PATH:
 		if len(cmd) < 9 {
@@ -362,10 +407,141 @@ func (s *Session) handlePermitted(opcode byte, cmd []byte) {
 		return
 	}
 
+	if opcode == framing.CMD_GET_CHANNEL && len(cmd) >= 2 {
+		if cached, ok := s.server.upstream.CachedChannel(cmd[1]); ok {
+			if s.server.metrics != nil {
+				s.server.metrics.IncChannelCacheHit()
+			}
+			_ = s.WriteFrame(cached)
+			return
+		}
+		resp, err := s.server.upstream.Execute(s.ctx, cmd)
+		if err != nil || len(resp) == 0 {
+			_ = s.WriteFrame([]byte{framing.RESP_CODE_ERR})
+			return
+		}
+		if resp[0] == framing.RESP_CODE_CHANNEL_INFO {
+			s.server.upstream.SetCachedChannel(cmd[1], resp)
+		}
+		_ = s.WriteFrame(resp)
+		return
+	}
+
+	if opcode == framing.CMD_SEND_TXT_MSG {
+		resp, err := s.server.upstream.ExecuteWithHook(s.ctx, cmd, func(resp []byte) {
+			if len(resp) >= 6 && resp[0] == framing.RESP_CODE_SENT {
+				ackCRC := binary.LittleEndian.Uint32(resp[2:6])
+				var timeoutMS uint32
+				if len(resp) >= 10 {
+					timeoutMS = binary.LittleEndian.Uint32(resp[6:10])
+				}
+				ttl := 3 * time.Duration(timeoutMS) * time.Millisecond
+				if ttl < 2*time.Minute {
+					ttl = 2 * time.Minute
+				}
+				s.server.registerAckRoute(ackCRC, s.id, ttl)
+			}
+		})
+		if err != nil || len(resp) == 0 {
+			_ = s.WriteFrame([]byte{framing.RESP_CODE_ERR})
+			return
+		}
+		if err := s.WriteFrame(resp); err != nil {
+			return
+		}
+		if resp[0] == framing.RESP_CODE_SENT && len(cmd) >= 14 && cmd[1] == 0 {
+			s.synthesizeDMEcho(cmd)
+		}
+		return
+	}
+
 	resp, err := s.server.upstream.Execute(s.ctx, cmd)
 	if err != nil || len(resp) == 0 {
 		_ = s.WriteFrame([]byte{framing.RESP_CODE_ERR})
 		return
 	}
-	_ = s.WriteFrame(resp)
+	if err := s.WriteFrame(resp); err != nil {
+		return
+	}
+	if opcode == framing.CMD_SEND_CHANNEL_TXT_MSG && resp[0] == framing.RESP_CODE_OK && len(cmd) >= 8 && cmd[1] == 0 {
+		s.synthesizeChannelEcho(cmd)
+	}
+}
+
+func (s *Session) synthesizeChannelEcho(cmd []byte) {
+	if !s.server.hasChannelEchoListener || s.server.buffer == nil {
+		return
+	}
+	selfName := ""
+	if s.server.upstream != nil {
+		selfName = s.server.upstream.SelfName()
+	}
+	if selfName == "" {
+		selfName = "Self"
+	}
+	text := strings.TrimRight(string(cmd[7:]), "\x00")
+	body := truncateUTF8(selfName+": "+text, framing.FirmwareMaxFrameSize-11)
+
+	echo := make([]byte, 11+len(body))
+	echo[0] = framing.RESP_CODE_CHANNEL_MSG_RECV_V3
+	echo[4] = cmd[2]
+	echo[5] = framing.PathLenDirect
+	echo[6] = 0
+	copy(echo[7:11], cmd[3:7])
+	copy(echo[11:], body)
+
+	if _, err := s.server.buffer.AppendEcho(echo, s.cursorGroup); err != nil {
+		slog.Error("failed to append channel outbound echo", "cursor_group", s.cursorGroup, "error", err)
+		if s.server.metrics != nil {
+			s.server.metrics.IncStorageErrors()
+		}
+	}
+	if s.server.metrics != nil {
+		s.server.metrics.IncOutboundEcho("channel")
+	}
+	s.server.NotifyClientsWithUnread()
+}
+
+func (s *Session) synthesizeDMEcho(cmd []byte) {
+	if !s.server.hasDMEchoListener || s.server.buffer == nil {
+		return
+	}
+	text := strings.TrimRight(string(cmd[13:]), "\x00")
+	body := truncateUTF8("[Sent] "+text, framing.FirmwareMaxFrameSize-16)
+
+	echo := make([]byte, 16+len(body))
+	echo[0] = framing.RESP_CODE_CONTACT_MSG_RECV_V3
+	copy(echo[4:10], cmd[7:13])
+	echo[10] = framing.PathLenDirect
+	echo[11] = 0
+	copy(echo[12:16], cmd[3:7])
+	copy(echo[16:], body)
+
+	if _, err := s.server.buffer.AppendEcho(echo, s.cursorGroup); err != nil {
+		slog.Error("failed to append DM outbound echo", "cursor_group", s.cursorGroup, "error", err)
+		if s.server.metrics != nil {
+			s.server.metrics.IncStorageErrors()
+		}
+	}
+	if s.server.metrics != nil {
+		s.server.metrics.IncOutboundEcho("dm")
+	}
+	s.server.NotifyClientsWithUnread()
+}
+
+func truncateUTF8(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	lastValid := 0
+	for i := range s {
+		if i > maxBytes {
+			break
+		}
+		lastValid = i
+	}
+	return s[:lastValid]
 }

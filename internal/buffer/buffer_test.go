@@ -449,3 +449,97 @@ func TestRXLogPersistenceAcrossRestartAndCorruptTailCompaction(t *testing.T) {
 		t.Fatalf("recovered RXLog/Payload mismatch: rx=%x msg=%x", e1.RXLogPayload, e1.Payload)
 	}
 }
+
+func TestEchoFilteringCursorAdvanceAndDeferredAck(t *testing.T) {
+	dir := t.TempDir()
+	ring, err := NewRingBuffer(dir, 100)
+	if err != nil {
+		t.Fatalf("NewRingBuffer failed: %v", err)
+	}
+
+	// Seq 1: echo from "phone"
+	seq1, err := ring.AppendEcho([]byte{framing.RESP_CODE_CHANNEL_MSG_RECV_V3, 0, 0, 0, 0, 0xFF, 0, 1, 0, 0, 0, 'M', 'e', ':', ' ', '1'}, "phone")
+	if err != nil || seq1 != 1 {
+		t.Fatalf("AppendEcho failed: seq=%d err=%v", seq1, err)
+	}
+	// Seq 2: inbound message (OriginCursorGroup == "")
+	seq2, err := ring.AppendWithRXLogSeq([]byte{framing.RESP_CODE_CHANNEL_MSG_RECV_V3, 12, 0, 0, 0, 0x01, 0, 2, 0, 0, 0, 'B', 'o', 'b'}, nil)
+	if err != nil || seq2 != 2 {
+		t.Fatalf("AppendWithRXLogSeq failed: seq=%d err=%v", seq2, err)
+	}
+	// Seq 3: another echo from "phone"
+	seq3, err := ring.AppendEcho([]byte{framing.RESP_CODE_CHANNEL_MSG_RECV_V3, 0, 0, 0, 0, 0xFF, 0, 3, 0, 0, 0, 'M', 'e', ':', ' ', '3'}, "phone")
+	if err != nil || seq3 != 3 {
+		t.Fatalf("AppendEcho 3 failed: seq=%d err=%v", seq3, err)
+	}
+
+	phoneFilter := func(e MessageEntry) bool {
+		return e.OriginCursorGroup != "phone"
+	}
+
+	if !ring.HasUnreadFiltered("phone", phoneFilter) {
+		t.Fatal("expected phone to have unread seq 2")
+	}
+
+	// Deferred sync for phone: skips seq 1, delivers seq 2 without advancing cursor
+	var got MessageEntry
+	deliveredSeq, delivered, err := ring.SyncNextEntryFiltered("phone", true, phoneFilter, func(e MessageEntry) error {
+		got = e
+		return nil
+	})
+	if err != nil || !delivered || deliveredSeq != 2 || got.SeqID != 2 {
+		t.Fatalf("expected deferred delivery of seq 2, got seq=%d delivered=%v entry=%+v err=%v", deliveredSeq, delivered, got, err)
+	}
+	if cur := ring.cursors.GetCursor("phone"); cur != 0 {
+		t.Fatalf("expected cursor still 0 before AdvanceCursor, got %d", cur)
+	}
+
+	// Commit seq 2, then try to rewind to seq 1 (must be ignored)
+	if err := ring.AdvanceCursor("phone", 2); err != nil {
+		t.Fatalf("AdvanceCursor 2 failed: %v", err)
+	}
+	if err := ring.AdvanceCursor("phone", 1); err != nil {
+		t.Fatalf("AdvanceCursor 1 failed: %v", err)
+	}
+	if cur := ring.cursors.GetCursor("phone"); cur != 2 {
+		t.Fatalf("expected monotonic cursor 2, got %d", cur)
+	}
+
+	// Only seq 3 (phone's own echo) remains: HasUnreadFiltered must be false!
+	if ring.HasUnreadFiltered("phone", phoneFilter) {
+		t.Fatal("expected HasUnreadFiltered false when only self-echo seq 3 remains")
+	}
+
+	// SyncNextEntryFiltered skips seq 3, advances cursor past seq 3, and returns NO_MORE_MESSAGES
+	var noMore MessageEntry
+	deliveredSeq, delivered, err = ring.SyncNextEntryFiltered("phone", true, phoneFilter, func(e MessageEntry) error {
+		noMore = e
+		return nil
+	})
+	if err != nil || delivered || deliveredSeq != 0 || noMore.Payload[0] != framing.RESP_CODE_NO_MORE_MESSAGES {
+		t.Fatalf("expected NO_MORE_MESSAGES, got seq=%d delivered=%v entry=%+v err=%v", deliveredSeq, delivered, noMore, err)
+	}
+	if cur := ring.cursors.GetCursor("phone"); cur != 3 {
+		t.Fatalf("expected cursor advanced past skipped echo seq 3, got %d", cur)
+	}
+
+	// Reopen from disk and verify OriginCursorGroup persisted across restart
+	_ = ring.Close()
+	reopened, err := NewRingBuffer(dir, 100)
+	if err != nil {
+		t.Fatalf("reopen failed: %v", err)
+	}
+	defer reopened.Close()
+
+	// "laptop" sees all 3 entries including OriginCursorGroup == "phone"
+	var laptopFirst MessageEntry
+	if err := reopened.SyncNextEntry("laptop", func(e MessageEntry) error {
+		laptopFirst = e
+		return nil
+	}); err != nil {
+		t.Fatalf("laptop sync failed: %v", err)
+	}
+	if laptopFirst.OriginCursorGroup != "phone" {
+		t.Fatalf("expected persisted OriginCursorGroup 'phone', got %q", laptopFirst.OriginCursorGroup)
+	}
+}

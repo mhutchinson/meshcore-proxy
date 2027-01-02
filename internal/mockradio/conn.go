@@ -166,11 +166,22 @@ func (c *clientConn) handleCommand(cmd []byte) {
 		copy(resp[1:], staged.body)
 		_ = c.writeFrame(framing.PrefixRadioToClient, resp)
 
-	case framing.CMD_SEND_TXT_MSG, framing.CMD_SEND_CHANNEL_TXT_MSG:
+	case framing.CMD_SEND_TXT_MSG:
 		c.server.recordSentMessage(cmd)
 		c.server.recordCommand(opcode)
 		c.server.applyResponseDelay()
-		_ = c.writeFrame(framing.PrefixRadioToClient, []byte{framing.RESP_CODE_SENT})
+		resp := make([]byte, 10)
+		resp[0] = framing.RESP_CODE_SENT
+		resp[1] = 0 // is_flood
+		binary.LittleEndian.PutUint32(resp[2:6], c.server.nextAckTag(cmd))
+		binary.LittleEndian.PutUint32(resp[6:10], 5000)
+		_ = c.writeFrame(framing.PrefixRadioToClient, resp)
+
+	case framing.CMD_SEND_CHANNEL_TXT_MSG:
+		c.server.recordSentMessage(cmd)
+		c.server.recordCommand(opcode)
+		c.server.applyResponseDelay()
+		_ = c.writeFrame(framing.PrefixRadioToClient, []byte{framing.RESP_CODE_OK})
 
 	case framing.CMD_SET_ADVERT_NAME:
 		c.server.recordCommand(opcode)

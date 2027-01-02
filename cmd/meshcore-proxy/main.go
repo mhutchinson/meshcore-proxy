@@ -102,6 +102,7 @@ func run(ctx context.Context, args []string) error {
 	harv := buffer.NewHarvester(up, ring,
 		buffer.WithRXCorrelator(correlator),
 		buffer.WithMetrics(reg),
+		buffer.WithDedupWindow(cfg.Storage.ParsedDedupWindow()),
 		buffer.WithOnStorageError(func(error) { reg.IncStorageErrors() }),
 		buffer.WithOnMessagesAvailable(func() {
 			if srv := proxyRef.Load(); srv != nil {

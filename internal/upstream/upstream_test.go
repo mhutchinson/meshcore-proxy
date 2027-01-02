@@ -642,3 +642,229 @@ func TestHandshakeClampsMaxChannelsTo64(t *testing.T) {
 		t.Fatalf("unexpected probed range: first=%d last=%d", probed[0], probed[len(probed)-1])
 	}
 }
+
+func TestSelfNameExtractionAndUpdates(t *testing.T) {
+	radio, err := mockradio.New()
+	if err != nil {
+		t.Fatalf("failed to start mockradio: %v", err)
+	}
+	defer radio.Close()
+
+	client := New(radio.Addr().String(), WithReconnectDelay(50*time.Millisecond))
+	defer client.Close()
+
+	for i := 0; i < 40 && !client.Connected(); i++ {
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !client.Connected() {
+		t.Fatal("client never connected")
+	}
+
+	if got := client.SelfName(); got != "MOCK-RADIO" {
+		t.Fatalf("expected default SelfName 'MOCK-RADIO', got %q", got)
+	}
+
+	// Update name via CMD_SET_ADVERT_NAME
+	ctx := context.Background()
+	resp, err := client.Execute(ctx, append([]byte{framing.CMD_SET_ADVERT_NAME}, []byte("Gateway-01")...))
+	if err != nil || len(resp) == 0 || resp[0] != framing.RESP_CODE_OK {
+		t.Fatalf("CMD_SET_ADVERT_NAME failed: %v %v", resp, err)
+	}
+	if got := client.SelfName(); got != "Gateway-01" {
+		t.Fatalf("expected updated SelfName 'Gateway-01', got %q", got)
+	}
+
+	// Short cachedSelfInfo (< 59 bytes) returns ""
+	client.UpdateCachedSelfInfo(make([]byte, 58))
+	if got := client.SelfName(); got != "" {
+		t.Fatalf("expected empty SelfName for 58-byte SELF_INFO, got %q", got)
+	}
+
+	// Trailing NULs trimmed
+	withNul := make([]byte, 64)
+	withNul[0] = framing.RESP_CODE_SELF_INFO
+	copy(withNul[58:], "Bob\x00\x00\x00")
+	client.UpdateCachedSelfInfo(withNul)
+	if got := client.SelfName(); got != "Bob" {
+		t.Fatalf("expected trimmed SelfName 'Bob', got %q", got)
+	}
+}
+
+func TestChannelCacheProbeSetResetAndReconnect(t *testing.T) {
+	var secret0 [16]byte
+	for i := range secret0 {
+		secret0[i] = byte(i + 1)
+	}
+	radio, err := mockradio.New(mockradio.WithChannel(0, "Public", secret0))
+	if err != nil {
+		t.Fatalf("failed to start mockradio: %v", err)
+	}
+	defer radio.Close()
+
+	var connectedCount atomic.Int32
+	client := New(radio.Addr().String(),
+		WithReconnectDelay(30*time.Millisecond),
+		WithOnConnected(func() { connectedCount.Add(1) }),
+	)
+	defer client.Close()
+
+	for i := 0; i < 60 && connectedCount.Load() < 1; i++ {
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !client.Connected() {
+		t.Fatal("client failed to connect")
+	}
+
+	ch0, ok := client.CachedChannel(0)
+	if !ok || len(ch0) != 50 || ch0[0] != framing.RESP_CODE_CHANNEL_INFO || !bytes.HasPrefix(ch0[2:34], []byte("Public\x00")) {
+		t.Fatalf("unexpected cached slot 0: ok=%v frame=%v", ok, ch0)
+	}
+
+	// Mutating returned slice must not corrupt cache
+	ch0[2] = 'X'
+	ch0Again, _ := client.CachedChannel(0)
+	if ch0Again[2] != 'P' {
+		t.Fatalf("CachedChannel returned uncloned slice")
+	}
+
+	// CMD_SET_CHANNEL updates cache
+	setCmd := make([]byte, 50)
+	setCmd[0] = framing.CMD_SET_CHANNEL
+	setCmd[1] = 2
+	copy(setCmd[2:34], "#mesh")
+	for i := 34; i < 50; i++ {
+		setCmd[i] = 0x5A
+	}
+	ctx := context.Background()
+	if resp, err := client.Execute(ctx, setCmd); err != nil || len(resp) == 0 || resp[0] != framing.RESP_CODE_OK {
+		t.Fatalf("CMD_SET_CHANNEL failed: %v %v", resp, err)
+	}
+	ch2, ok := client.CachedChannel(2)
+	if !ok || len(ch2) != 50 || !bytes.HasPrefix(ch2[2:34], []byte("#mesh\x00")) || !bytes.Equal(ch2[34:50], setCmd[34:50]) {
+		t.Fatalf("expected updated cached slot 2, got ok=%v frame=%v", ok, ch2)
+	}
+
+	// CMD_FACTORY_RESET clears and re-probes channel cache
+	radio.SetChannel(2, "", [16]byte{})
+	if resp, err := client.Execute(ctx, []byte{framing.CMD_FACTORY_RESET, 'r', 'e', 's', 'e', 't'}); err != nil || len(resp) == 0 || resp[0] != framing.RESP_CODE_OK {
+		t.Fatalf("CMD_FACTORY_RESET failed: %v %v", resp, err)
+	}
+	ch2Reset, ok := client.CachedChannel(2)
+	if !ok || !bytes.Equal(ch2Reset[2:34], make([]byte, 32)) {
+		t.Fatalf("expected slot 2 cleared after factory reset re-probe, got ok=%v name=%x", ok, ch2Reset[2:34])
+	}
+}
+
+func TestExecuteWithHookRunsBeforeSubsequentPush(t *testing.T) {
+	pushObserved := make(chan bool, 1)
+	var hooked atomic.Bool
+
+	addr := fakeHandshakeRadio(t, func(conn net.Conn) {
+		// Handshake 1: DEVICE_QUERY
+		if _, err := framing.ReadClientFrame(conn); err != nil {
+			return
+		}
+		_ = framing.WriteRadioFrame(conn, []byte{framing.RESP_CODE_DEVICE_INFO, 3, 1, 0})
+		// Handshake 2: APP_START
+		if _, err := framing.ReadClientFrame(conn); err != nil {
+			return
+		}
+		_ = framing.WriteRadioFrame(conn, []byte{framing.RESP_CODE_SELF_INFO, 1})
+		// Command: CMD_SEND_TXT_MSG -> immediately write RESP_CODE_SENT followed by 0x82 in back-to-back writes
+		if _, err := framing.ReadClientFrame(conn); err != nil {
+			return
+		}
+		_ = framing.WriteRadioFrame(conn, []byte{framing.RESP_CODE_SENT, 0, 0x11, 0x22, 0x33, 0x44, 0x88, 0x13, 0, 0})
+		_ = framing.WriteRadioFrame(conn, []byte{framing.PUSH_CODE_SEND_CONFIRMED, 0x11, 0x22, 0x33, 0x44, 0x50, 0, 0, 0})
+		_, _ = framing.ReadClientFrame(conn)
+	})
+
+	client := New(addr.String(),
+		WithReconnectDelay(50*time.Millisecond),
+		WithOnPush(func(p []byte) {
+			if len(p) > 0 && p[0] == framing.PUSH_CODE_SEND_CONFIRMED {
+				pushObserved <- hooked.Load()
+			}
+		}),
+	)
+	defer client.Close()
+
+	for i := 0; i < 40 && !client.Connected(); i++ {
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !client.Connected() {
+		t.Fatal("client never connected")
+	}
+
+	resp, err := client.ExecuteWithHook(context.Background(), []byte{framing.CMD_SEND_TXT_MSG, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 'h', 'i'}, func(r []byte) {
+		if len(r) >= 6 && r[0] == framing.RESP_CODE_SENT {
+			hooked.Store(true)
+		}
+	})
+	if err != nil || len(resp) != 10 || resp[0] != framing.RESP_CODE_SENT {
+		t.Fatalf("unexpected ExecuteWithHook result: resp=%v err=%v", resp, err)
+	}
+
+	select {
+	case wasHooked := <-pushObserved:
+		if !wasHooked {
+			t.Fatal("onPush observed 0x82 BEFORE ExecuteWithHook callback ran")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for 0x82 push")
+	}
+}
+
+func TestShortChannelInfoFrameDoesNotPanic(t *testing.T) {
+	addr := fakeHandshakeRadio(t, func(conn net.Conn) {
+		if _, err := framing.ReadClientFrame(conn); err != nil {
+			return
+		}
+		_ = framing.WriteRadioFrame(conn, []byte{framing.RESP_CODE_DEVICE_INFO, 3, 1, 2})
+		if _, err := framing.ReadClientFrame(conn); err != nil {
+			return
+		}
+		_ = framing.WriteRadioFrame(conn, []byte{framing.RESP_CODE_SELF_INFO, 1})
+		for {
+			cmd, err := framing.ReadClientFrame(conn)
+			if err != nil {
+				return
+			}
+			switch cmd[0] {
+			case framing.CMD_GET_CHANNEL:
+				// Return malformed 1-byte RESP_CODE_CHANNEL_INFO during both probe and refresh
+				_ = framing.WriteRadioFrame(conn, []byte{framing.RESP_CODE_CHANNEL_INFO})
+			case framing.CMD_FACTORY_RESET:
+				_ = framing.WriteRadioFrame(conn, []byte{framing.RESP_CODE_OK})
+			}
+		}
+	})
+
+	client := New(addr.String(), WithReconnectDelay(50*time.Millisecond))
+	defer client.Close()
+
+	for i := 0; i < 60 && !client.Connected(); i++ {
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !client.Connected() {
+		t.Fatal("client never connected")
+	}
+
+	if _, ok := client.CachedChannel(0); ok {
+		t.Fatal("expected malformed 1-byte RESP_CODE_CHANNEL_INFO not to be cached")
+	}
+
+	// SetCachedChannel must also ignore 1-byte RESP_CODE_CHANNEL_INFO
+	client.SetCachedChannel(0, []byte{framing.RESP_CODE_CHANNEL_INFO})
+	if _, ok := client.CachedChannel(0); ok {
+		t.Fatal("expected SetCachedChannel to reject 1-byte frame")
+	}
+
+	// Trigger refreshChannelsLocked via CMD_FACTORY_RESET and confirm no panic
+	if resp, err := client.Execute(context.Background(), []byte{framing.CMD_FACTORY_RESET, 'r', 'e', 's', 'e', 't'}); err != nil || len(resp) == 0 || resp[0] != framing.RESP_CODE_OK {
+		t.Fatalf("CMD_FACTORY_RESET failed: %v %v", resp, err)
+	}
+	if _, ok := client.CachedChannel(0); ok {
+		t.Fatal("expected malformed 1-byte frame not cached after refresh")
+	}
+}

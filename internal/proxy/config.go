@@ -67,6 +67,19 @@ type StorageConfig struct {
 	Dir                string `yaml:"dir"`
 	Path               string `yaml:"path"`
 	RingBufferCapacity int    `yaml:"ring_buffer_capacity"`
+	DedupWindow        string `yaml:"dedup_window"`
+}
+
+// ParsedDedupWindow parses DedupWindow as a time.Duration, returning 0 if unset or invalid.
+func (s StorageConfig) ParsedDedupWindow() time.Duration {
+	if strings.TrimSpace(s.DedupWindow) == "" {
+		return 0
+	}
+	d, err := time.ParseDuration(s.DedupWindow)
+	if err != nil || d < 0 {
+		return 0
+	}
+	return d
 }
 
 // StorageDir returns the directory to use for disk storage, checking both dir and path.
@@ -85,6 +98,13 @@ func (s *StorageConfig) StorageDir() string {
 	return "./data"
 }
 
+// Outbound echo policy constants for ListenerConfig.EchoOutbound.
+const (
+	EchoOutboundNone     = "none"
+	EchoOutboundChannels = "channels"
+	EchoOutboundAll      = "all"
+)
+
 // ListenerConfig configures a dedicated TCP listener port with role and cursor settings.
 type ListenerConfig struct {
 	Name                  string `yaml:"name"`
@@ -94,12 +114,30 @@ type ListenerConfig struct {
 	AllowPrivateKeyExport bool   `yaml:"allow_private_key_export"`
 	AllowFactoryReset     bool   `yaml:"allow_factory_reset"`
 	ReplayRXLogOnSync     *bool  `yaml:"replay_rx_log_on_sync"`
+	EchoOutbound          string `yaml:"echo_outbound"`
+	DeferredCursorAck     *bool  `yaml:"deferred_cursor_ack"`
 }
 
 // ShouldReplayRXLogOnSync reports whether correlated 0x88 RX log frames are replayed
 // ahead of offline messages during CMD_SYNC_NEXT_MESSAGE (defaults to true).
 func (l ListenerConfig) ShouldReplayRXLogOnSync() bool {
 	return l.ReplayRXLogOnSync == nil || *l.ReplayRXLogOnSync
+}
+
+// ShouldDeferCursorAck reports whether cursor commits are deferred until the client's
+// next valid frame arrives (defaults to true).
+func (l ListenerConfig) ShouldDeferCursorAck() bool {
+	return l.DeferredCursorAck == nil || *l.DeferredCursorAck
+}
+
+// EffectiveEchoOutbound returns the normalized outbound echo mode ("none", "channels", or "all").
+func (l ListenerConfig) EffectiveEchoOutbound() string {
+	switch l.EchoOutbound {
+	case EchoOutboundChannels, EchoOutboundAll:
+		return l.EchoOutbound
+	default:
+		return EchoOutboundNone
+	}
 }
 
 // LoadConfig reads and strictly parses a YAML configuration file from path, applying defaults
@@ -133,6 +171,16 @@ func (c *Config) Validate() error {
 		return errors.New("upstream.address must not be empty")
 	}
 
+	if strings.TrimSpace(c.Storage.DedupWindow) != "" {
+		d, err := time.ParseDuration(c.Storage.DedupWindow)
+		if err != nil {
+			return fmt.Errorf("storage.dedup_window %q: %w", c.Storage.DedupWindow, err)
+		}
+		if d < 0 {
+			return fmt.Errorf("storage.dedup_window %q must not be negative", c.Storage.DedupWindow)
+		}
+	}
+
 	switch strings.ToLower(c.Logging.Level) {
 	case "debug", "info", "warn", "error":
 	default:
@@ -160,6 +208,11 @@ func (c *Config) Validate() error {
 		case RoleObserver, RoleChat, RoleOperator, RoleAdmin:
 		default:
 			return fmt.Errorf("listener %q: unknown role %q (want observer, chat, operator, or admin)", l.Name, l.Role)
+		}
+		switch l.EchoOutbound {
+		case "", EchoOutboundNone, EchoOutboundChannels, EchoOutboundAll:
+		default:
+			return fmt.Errorf("listener %q: invalid echo_outbound %q (want none, channels, or all)", l.Name, l.EchoOutbound)
 		}
 		if _, dup := names[l.Name]; dup {
 			return fmt.Errorf("duplicate listener name %q", l.Name)
@@ -214,6 +267,13 @@ func (c *Config) ApplyDefaults() {
 		if c.Listeners[i].ReplayRXLogOnSync == nil {
 			defaultReplay := true
 			c.Listeners[i].ReplayRXLogOnSync = &defaultReplay
+		}
+		if c.Listeners[i].EchoOutbound == "" {
+			c.Listeners[i].EchoOutbound = EchoOutboundNone
+		}
+		if c.Listeners[i].DeferredCursorAck == nil {
+			defaultDefer := true
+			c.Listeners[i].DeferredCursorAck = &defaultDefer
 		}
 	}
 }

@@ -48,15 +48,15 @@ The companion radio firmware implements contact sharing as a multi-frame stream 
 
 ### 1.4 Handshake Protocol Negotiation & Device Identity
 1. **Protocol Version Pinning (`CMD_DEVICE_QUERY` `22`)**: The mock radio accepts client-requested protocol version (such as version 3), records the active negotiated version, and returns `RESP_CODE_DEVICE_INFO` (`13`) with emulated firmware revision, board type, and protocol capability flags.
-2. **Application Start (`CMD_APP_START` `1`)**: Returns `RESP_CODE_SELF_INFO` (`5`) containing node callsign/name, MAC address, and public key.
+2. **Application Start (`CMD_APP_START` `1`)**: Returns a firmware-faithful `>= 58`-byte `RESP_CODE_SELF_INFO` (`5`) payload containing radio parameters, 32-byte public key, and `node_name` starting at byte offset `58` (running to frame end without NUL termination).
 
 ### 1.5 Mutative & Administrative Opcode State Machine
 The mock radio provides deterministic handlers for all standard MeshCore commands:
-* **Outbound Text Messages (`CMD_SEND_TXT_MSG` `2` & `CMD_SEND_CHANNEL_TXT_MSG` `3`)**: Captures outbound message payloads into an inspection slice for test assertions and returns `RESP_CODE_SENT` (`6`).
+* **Outbound Text Messages (`CMD_SEND_TXT_MSG` `2` & `CMD_SEND_CHANNEL_TXT_MSG` `3`)**: Captures outbound message payloads into an inspection slice for test assertions. `CMD_SEND_TXT_MSG` (`2`) returns a 10-byte `[RESP_CODE_SENT (6), is_flood(0), tag_or_ack(u32 LE), est_timeout_ms(u32 LE)]` with a deterministic non-zero `tag_or_ack` and `est_timeout_ms = 5000`; `CMD_SEND_CHANNEL_TXT_MSG` (`3`) returns `[RESP_CODE_OK (0)]`, matching physical firmware.
 * **Time & Contact Updates (`CMD_SET_DEVICE_TIME` `6` & `CMD_ADD_UPDATE_CONTACT` `9`)**: Updates mock radio internal state and returns `RESP_CODE_OK` (`0`).
 * **Channel Configuration (`CMD_SET_CHANNEL` `32`)**: Stores channel settings and returns `RESP_CODE_OK` (`0`).
 * **Guarded Administrative Opcodes (`CMD_EXPORT_PRIVATE_KEY` `23` & `CMD_FACTORY_RESET` `51`)**: Simulates export of radio private key or memory clearing, returning `RESP_CODE_OK` (`0`).
-* **Advert Path Table & Identity Mutations (`CMD_GET_ADVERT_PATH` `42`, `CMD_SET_ADVERT_NAME` `8`, `CMD_SEND_TELEMETRY_REQ` `39`)**: Maintains a volatile 16-entry MRU `advert_paths` ring (evicting oldest entries and clearable via `ClearAdvertPaths` to simulate reboot), updates `selfInfo` on `CMD_SET_ADVERT_NAME`, and emulates the 4-byte self-telemetry `0x8B` response quirk.
+* **Advert Path Table & Identity Mutations (`CMD_GET_ADVERT_PATH` `42`, `CMD_SET_ADVERT_NAME` `8`, `CMD_SEND_TELEMETRY_REQ` `39`)**: Maintains a volatile 16-entry MRU `advert_paths` ring (evicting oldest entries and clearable via `ClearAdvertPaths` to simulate reboot), updates `selfInfo[58:]` on `CMD_SET_ADVERT_NAME`, and emulates the 4-byte self-telemetry `0x8B` response quirk.
 * **General Synchronous Queries**: Responds with valid `RESP_CODE_OK` (`0`) or specific response frames matching protocol definitions.
 
 ### 1.6 Scriptable RF Event & Fault Injection Interface

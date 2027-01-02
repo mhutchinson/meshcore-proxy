@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"io"
@@ -17,6 +18,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/mhutchinson/meshcore-proxy/internal/buffer"
 	"github.com/mhutchinson/meshcore-proxy/internal/framing"
@@ -1665,5 +1667,825 @@ func TestChannelHashObservabilityAndLiveSetChannelE2E(t *testing.T) {
 		if !strings.Contains(out, want) {
 			t.Fatalf("after CMD_SET_CHANNEL expected %q in:\n%s", want, out)
 		}
+	}
+}
+
+func TestLoadConfigMilestone5ValidationAndDefaults(t *testing.T) {
+	const base = "upstream:\n  address: \"127.0.0.1:5000\"\n"
+	tests := []struct {
+		name    string
+		yaml    string
+		wantErr string
+	}{
+		{
+			name: "valid defaults",
+			yaml: base + "listeners:\n  - name: phone\n    role: chat\n    bind: \"127.0.0.1:5000\"\n",
+		},
+		{
+			name: "valid echo and dedup",
+			yaml: base + "storage:\n  dedup_window: 30s\nlisteners:\n  - name: phone\n    role: chat\n    bind: \"127.0.0.1:5000\"\n    echo_outbound: channels\n    deferred_cursor_ack: false\n  - name: laptop\n    role: chat\n    bind: \"127.0.0.1:5001\"\n    echo_outbound: all\n",
+		},
+		{
+			name:    "invalid echo_outbound",
+			yaml:    base + "listeners:\n  - name: phone\n    bind: \"127.0.0.1:5000\"\n    echo_outbound: dm_only\n",
+			wantErr: "invalid echo_outbound",
+		},
+		{
+			name:    "invalid dedup_window syntax",
+			yaml:    base + "storage:\n  dedup_window: forever\nlisteners:\n  - name: phone\n    bind: \"127.0.0.1:5000\"\n",
+			wantErr: "storage.dedup_window",
+		},
+		{
+			name:    "negative dedup_window",
+			yaml:    base + "storage:\n  dedup_window: -5s\nlisteners:\n  - name: phone\n    bind: \"127.0.0.1:5000\"\n",
+			wantErr: "must not be negative",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			p := filepath.Join(t.TempDir(), "config.yaml")
+			if err := os.WriteFile(p, []byte(tc.yaml), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			cfg, err := LoadConfig(p)
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("expected error containing %q, got %v", tc.wantErr, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if tc.name == "valid defaults" {
+				if cfg.Listeners[0].EchoOutbound != EchoOutboundNone {
+					t.Fatalf("expected default EchoOutbound 'none', got %q", cfg.Listeners[0].EchoOutbound)
+				}
+				if !cfg.Listeners[0].ShouldDeferCursorAck() {
+					t.Fatal("expected default DeferredCursorAck true")
+				}
+				if cfg.Storage.ParsedDedupWindow() != 0 {
+					t.Fatalf("expected default dedup_window 0, got %v", cfg.Storage.ParsedDedupWindow())
+				}
+			}
+			if tc.name == "valid echo and dedup" {
+				if cfg.Storage.ParsedDedupWindow() != 30*time.Second {
+					t.Fatalf("expected dedup_window 30s, got %v", cfg.Storage.ParsedDedupWindow())
+				}
+				if cfg.Listeners[0].ShouldDeferCursorAck() {
+					t.Fatal("expected listener 0 DeferredCursorAck false")
+				}
+				if !cfg.Listeners[1].ShouldDeferCursorAck() {
+					t.Fatal("expected listener 1 DeferredCursorAck default true")
+				}
+			}
+		})
+	}
+}
+
+func setupM5Proxy(t *testing.T, radio *mockradio.Server, listeners []ListenerConfig, dedupWindow time.Duration) (*Server, *upstream.Client, *buffer.RingBuffer, *buffer.Harvester, *metrics.Registry) {
+	t.Helper()
+	ring, err := buffer.NewRingBuffer(t.TempDir(), 200)
+	if err != nil {
+		t.Fatalf("NewRingBuffer failed: %v", err)
+	}
+	reg := metrics.NewRegistry()
+	var proxyRef atomic.Pointer[Server]
+	var harvRef atomic.Pointer[buffer.Harvester]
+
+	up := upstream.New(radio.Addr().String(),
+		upstream.WithReconnectDelay(50*time.Millisecond),
+		upstream.WithMetrics(reg),
+		upstream.WithOnPush(func(payload []byte) {
+			if srv := proxyRef.Load(); srv != nil {
+				srv.HandleUpstreamPush(payload)
+			}
+		}),
+		upstream.WithOnConnected(func() {
+			if h := harvRef.Load(); h != nil {
+				h.Trigger()
+			}
+		}),
+	)
+
+	harv := buffer.NewHarvester(up, ring,
+		buffer.WithMetrics(reg),
+		buffer.WithSweepInterval(0),
+		buffer.WithDedupWindow(dedupWindow),
+		buffer.WithOnMessagesAvailable(func() {
+			if srv := proxyRef.Load(); srv != nil {
+				srv.NotifyClientsWithUnread()
+			}
+		}),
+	)
+	harvRef.Store(harv)
+
+	cfg := &Config{Listeners: listeners}
+	srv, err := NewServer(cfg, up, ring, harv, WithMetrics(reg))
+	if err != nil {
+		t.Fatalf("NewServer failed: %v", err)
+	}
+	proxyRef.Store(srv)
+
+	for i := 0; i < 60 && !up.Connected(); i++ {
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !up.Connected() {
+		t.Fatal("upstream never connected")
+	}
+	return srv, up, ring, harv, reg
+}
+
+func TestOutboundMessageEchoOptIn(t *testing.T) {
+	radio, err := mockradio.New()
+	if err != nil {
+		t.Fatalf("failed to start radio: %v", err)
+	}
+	defer radio.Close()
+
+	listeners := []ListenerConfig{
+		{Name: "phone", Role: RoleChat, Bind: "127.0.0.1:0", CursorGroup: "phone", EchoOutbound: "none"},
+		{Name: "ha", Role: RoleOperator, Bind: "127.0.0.1:0", CursorGroup: "ha", EchoOutbound: "none"},
+		{Name: "laptop", Role: RoleChat, Bind: "127.0.0.1:0", CursorGroup: "laptop", EchoOutbound: "channels"},
+		{Name: "tablet", Role: RoleChat, Bind: "127.0.0.1:0", CursorGroup: "tablet", EchoOutbound: "all"},
+	}
+	srv, up, ring, harv, reg := setupM5Proxy(t, radio, listeners, 0)
+	defer srv.Close()
+	defer up.Close()
+	defer ring.Close()
+	defer harv.Close()
+
+	dial := func(name string) net.Conn {
+		c, err := net.Dial("tcp", srv.ListenerAddr(name).String())
+		if err != nil {
+			t.Fatalf("dial %s failed: %v", name, err)
+		}
+		return c
+	}
+	phone := dial("phone")
+	defer phone.Close()
+	ha := dial("ha")
+	defer ha.Close()
+	laptop := dial("laptop")
+	defer laptop.Close()
+	tablet := dial("tablet")
+	defer tablet.Close()
+
+	time.Sleep(30 * time.Millisecond)
+
+	// 1. Phone sends a channel text message (ch=2)
+	chCmd := make([]byte, 7+len("hello mesh"))
+	chCmd[0] = framing.CMD_SEND_CHANNEL_TXT_MSG
+	chCmd[1] = 0 // txt_type
+	chCmd[2] = 2 // channel_idx
+	binary.LittleEndian.PutUint32(chCmd[3:7], 1700000001)
+	copy(chCmd[7:], "hello mesh")
+
+	if err := framing.WriteClientFrame(phone, chCmd); err != nil {
+		t.Fatal(err)
+	}
+	_ = phone.SetReadDeadline(time.Now().Add(time.Second))
+	okResp, err := framing.ReadRadioFrame(phone)
+	if err != nil || okResp[0] != framing.RESP_CODE_OK {
+		t.Fatalf("expected RESP_CODE_OK, got %v err=%v", okResp, err)
+	}
+
+	// Phone (self) and HA (echo_outbound=none) must NOT get 0x83!
+	for _, c := range []net.Conn{phone, ha} {
+		_ = c.SetReadDeadline(time.Now().Add(60 * time.Millisecond))
+		if f, err := framing.ReadRadioFrame(c); err == nil {
+			t.Fatalf("unexpected push frame %v on non-echo listener", f)
+		}
+	}
+
+	// Laptop (channels) and Tablet (all) MUST get 0x83 and sync RESP_CODE_CHANNEL_MSG_RECV_V3 (17)
+	for _, tc := range []struct {
+		name string
+		conn net.Conn
+	}{
+		{"laptop", laptop},
+		{"tablet", tablet},
+	} {
+		_ = tc.conn.SetReadDeadline(time.Now().Add(time.Second))
+		push, err := framing.ReadRadioFrame(tc.conn)
+		if err != nil || push[0] != framing.PUSH_CODE_MSG_WAITING {
+			t.Fatalf("%s expected 0x83, got %v err=%v", tc.name, push, err)
+		}
+		if err := framing.WriteClientFrame(tc.conn, []byte{framing.CMD_SYNC_NEXT_MESSAGE}); err != nil {
+			t.Fatal(err)
+		}
+		msg, err := framing.ReadRadioFrame(tc.conn)
+		if err != nil || msg[0] != framing.RESP_CODE_CHANNEL_MSG_RECV_V3 {
+			t.Fatalf("%s expected opcode 17, got %v err=%v", tc.name, msg, err)
+		}
+		if msg[4] != 2 || msg[5] != framing.PathLenDirect || msg[6] != 0 {
+			t.Fatalf("%s unexpected channel echo header: %x", tc.name, msg[:11])
+		}
+		if binary.LittleEndian.Uint32(msg[7:11]) != 1700000001 {
+			t.Fatalf("%s unexpected timestamp: %x", tc.name, msg[7:11])
+		}
+		if gotText := string(msg[11:]); gotText != "MOCK-RADIO: hello mesh" {
+			t.Fatalf("%s expected 'MOCK-RADIO: hello mesh', got %q", tc.name, gotText)
+		}
+		// Drain to NO_MORE_MESSAGES (standard MeshCore sync loop; also commits deferred cursor ack)
+		if err := framing.WriteClientFrame(tc.conn, []byte{framing.CMD_SYNC_NEXT_MESSAGE}); err != nil {
+			t.Fatal(err)
+		}
+		if noMore, err := framing.ReadRadioFrame(tc.conn); err != nil || noMore[0] != framing.RESP_CODE_NO_MORE_MESSAGES {
+			t.Fatalf("%s expected NO_MORE_MESSAGES, got %v err=%v", tc.name, noMore, err)
+		}
+	}
+
+	// 2. Phone sends plain DM (txt_type=0) AND CLI DM (txt_type=3)
+	pubPrefix := []byte{0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF}
+	dmCmd := make([]byte, 13+len("secret hi"))
+	dmCmd[0] = framing.CMD_SEND_TXT_MSG
+	dmCmd[1] = 0 // plain text
+	dmCmd[2] = 0 // attempt
+	binary.LittleEndian.PutUint32(dmCmd[3:7], 1700000002)
+	copy(dmCmd[7:13], pubPrefix)
+	copy(dmCmd[13:], "secret hi")
+
+	if err := framing.WriteClientFrame(phone, dmCmd); err != nil {
+		t.Fatal(err)
+	}
+	_ = phone.SetReadDeadline(time.Now().Add(time.Second))
+	sentResp, err := framing.ReadRadioFrame(phone)
+	if err != nil || sentResp[0] != framing.RESP_CODE_SENT {
+		t.Fatalf("expected RESP_CODE_SENT, got %v err=%v", sentResp, err)
+	}
+
+	// CLI command (txt_type == 3) must NEVER be echoed
+	cliCmd := make([]byte, 13+len("ver"))
+	cliCmd[0] = framing.CMD_SEND_TXT_MSG
+	cliCmd[1] = 3
+	binary.LittleEndian.PutUint32(cliCmd[3:7], 1700000003)
+	copy(cliCmd[7:13], pubPrefix)
+	copy(cliCmd[13:], "ver")
+	if err := framing.WriteClientFrame(phone, cliCmd); err != nil {
+		t.Fatal(err)
+	}
+	if r, err := framing.ReadRadioFrame(phone); err != nil || r[0] != framing.RESP_CODE_SENT {
+		t.Fatalf("expected RESP_CODE_SENT for CLI, got %v err=%v", r, err)
+	}
+
+	// Laptop (channels) must NOT receive 0x83 for DM echo, and syncing returns NO_MORE_MESSAGES
+	_ = laptop.SetReadDeadline(time.Now().Add(60 * time.Millisecond))
+	if f, err := framing.ReadRadioFrame(laptop); err == nil {
+		t.Fatalf("laptop (channels) unexpectedly received push %v for DM echo", f)
+	}
+	if err := framing.WriteClientFrame(laptop, []byte{framing.CMD_SYNC_NEXT_MESSAGE}); err != nil {
+		t.Fatal(err)
+	}
+	_ = laptop.SetReadDeadline(time.Now().Add(time.Second))
+	if f, err := framing.ReadRadioFrame(laptop); err != nil || f[0] != framing.RESP_CODE_NO_MORE_MESSAGES {
+		t.Fatalf("laptop expected NO_MORE_MESSAGES (DM echo skipped), got %v err=%v", f, err)
+	}
+
+	// Tablet (all) receives 0x83 and syncs DM echo "[Sent] secret hi", then NO_MORE_MESSAGES (CLI not echoed)
+	_ = tablet.SetReadDeadline(time.Now().Add(time.Second))
+	if push, err := framing.ReadRadioFrame(tablet); err != nil || push[0] != framing.PUSH_CODE_MSG_WAITING {
+		t.Fatalf("tablet expected 0x83 for DM echo, got %v err=%v", push, err)
+	}
+	if err := framing.WriteClientFrame(tablet, []byte{framing.CMD_SYNC_NEXT_MESSAGE}); err != nil {
+		t.Fatal(err)
+	}
+	dmEcho, err := framing.ReadRadioFrame(tablet)
+	if err != nil || dmEcho[0] != framing.RESP_CODE_CONTACT_MSG_RECV_V3 {
+		t.Fatalf("tablet expected opcode 16, got %v err=%v", dmEcho, err)
+	}
+	if !bytes.Equal(dmEcho[4:10], pubPrefix) || dmEcho[10] != framing.PathLenDirect || dmEcho[11] != 0 {
+		t.Fatalf("tablet unexpected DM echo header: %x", dmEcho[:16])
+	}
+	if string(dmEcho[16:]) != "[Sent] secret hi" {
+		t.Fatalf("expected '[Sent] secret hi', got %q", dmEcho[16:])
+	}
+	if err := framing.WriteClientFrame(tablet, []byte{framing.CMD_SYNC_NEXT_MESSAGE}); err != nil {
+		t.Fatal(err)
+	}
+	if f, err := framing.ReadRadioFrame(tablet); err != nil || f[0] != framing.RESP_CODE_NO_MORE_MESSAGES {
+		t.Fatalf("tablet expected NO_MORE_MESSAGES (CLI not echoed), got %v err=%v", f, err)
+	}
+
+	// 3. Long multi-byte UTF-8 message truncates cleanly <= 172 bytes on rune boundary
+	longText := strings.Repeat("€", 70) // 210 bytes UTF-8
+	longCmd := make([]byte, 7+len(longText))
+	longCmd[0] = framing.CMD_SEND_CHANNEL_TXT_MSG
+	longCmd[1] = 0
+	longCmd[2] = 0
+	binary.LittleEndian.PutUint32(longCmd[3:7], 1700000004)
+	copy(longCmd[7:], longText)
+	if err := framing.WriteClientFrame(phone, longCmd); err != nil {
+		t.Fatal(err)
+	}
+	if r, err := framing.ReadRadioFrame(phone); err != nil || r[0] != framing.RESP_CODE_OK {
+		t.Fatalf("expected RESP_CODE_OK for long UTF-8 send, got %v err=%v", r, err)
+	}
+	if push, err := framing.ReadRadioFrame(tablet); err != nil || push[0] != framing.PUSH_CODE_MSG_WAITING {
+		t.Fatalf("tablet expected 0x83 for long echo, got %v err=%v", push, err)
+	}
+	if err := framing.WriteClientFrame(tablet, []byte{framing.CMD_SYNC_NEXT_MESSAGE}); err != nil {
+		t.Fatal(err)
+	}
+	longEcho, err := framing.ReadRadioFrame(tablet)
+	if err != nil || longEcho[0] != framing.RESP_CODE_CHANNEL_MSG_RECV_V3 {
+		t.Fatalf("tablet expected opcode 17, got %v err=%v", longEcho, err)
+	}
+	if len(longEcho) > framing.FirmwareMaxFrameSize {
+		t.Fatalf("expected echo payload <= %d bytes, got %d", framing.FirmwareMaxFrameSize, len(longEcho))
+	}
+	if !utf8.Valid(longEcho[11:]) {
+		t.Fatalf("expected valid UTF-8 after truncation, got %x", longEcho[11:])
+	}
+
+	var prom bytes.Buffer
+	if err := reg.WritePrometheus(&prom, srv.Snapshot()); err != nil {
+		t.Fatal(err)
+	}
+	promStr := prom.String()
+	if !strings.Contains(promStr, `meshcore_outbound_echoes_total{kind="channel"} 2`) ||
+		!strings.Contains(promStr, `meshcore_outbound_echoes_total{kind="dm"} 1`) {
+		t.Fatalf("unexpected outbound echo metrics:\n%s", promStr)
+	}
+}
+
+func TestDeferredCursorAckAtLeastOnceAndOptOut(t *testing.T) {
+	radio, err := mockradio.New()
+	if err != nil {
+		t.Fatalf("failed to start radio: %v", err)
+	}
+	defer radio.Close()
+
+	deferFalse := false
+	listeners := []ListenerConfig{
+		{Name: "deferred", Role: RoleChat, Bind: "127.0.0.1:0", CursorGroup: "deferred"}, // nil => true
+		{Name: "immediate", Role: RoleChat, Bind: "127.0.0.1:0", CursorGroup: "immediate", DeferredCursorAck: &deferFalse},
+	}
+	srv, up, ring, harv, _ := setupM5Proxy(t, radio, listeners, 0)
+	defer srv.Close()
+	defer up.Close()
+	defer ring.Close()
+	defer harv.Close()
+
+	_ = ring.Append([]byte{framing.RESP_CODE_CHANNEL_MSG_RECV_V3, 1, 0, 0, 0, 0xFF, 0, 1, 0, 0, 0, 'm', '1'})
+	_ = ring.Append([]byte{framing.RESP_CODE_CHANNEL_MSG_RECV_V3, 2, 0, 0, 0, 0xFF, 0, 2, 0, 0, 0, 'm', '2'})
+
+	// 1. Deferred listener: sync m1, disconnect WITHOUT sending next frame -> m1 re-delivered on reconnect!
+	c1, err := net.Dial("tcp", srv.ListenerAddr("deferred").String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = c1.SetReadDeadline(time.Now().Add(time.Second))
+	if err := framing.WriteClientFrame(c1, []byte{framing.CMD_SYNC_NEXT_MESSAGE}); err != nil {
+		t.Fatal(err)
+	}
+	m1, err := framing.ReadRadioFrame(c1)
+	if err != nil || string(m1[11:]) != "m1" {
+		t.Fatalf("expected m1, got %v err=%v", m1, err)
+	}
+	_ = c1.Close()
+	time.Sleep(30 * time.Millisecond)
+
+	// Reconnect -> m1 must be re-delivered!
+	c2, err := net.Dial("tcp", srv.ListenerAddr("deferred").String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c2.Close()
+	_ = c2.SetReadDeadline(time.Now().Add(time.Second))
+	if err := framing.WriteClientFrame(c2, []byte{framing.CMD_SYNC_NEXT_MESSAGE}); err != nil {
+		t.Fatal(err)
+	}
+	m1Retry, err := framing.ReadRadioFrame(c2)
+	if err != nil || string(m1Retry[11:]) != "m1" {
+		t.Fatalf("expected m1 re-delivered after unacked disconnect, got %v err=%v", m1Retry, err)
+	}
+
+	// Next CMD_SYNC_NEXT_MESSAGE commits m1 and delivers m2
+	if err := framing.WriteClientFrame(c2, []byte{framing.CMD_SYNC_NEXT_MESSAGE}); err != nil {
+		t.Fatal(err)
+	}
+	m2, err := framing.ReadRadioFrame(c2)
+	if err != nil || string(m2[11:]) != "m2" {
+		t.Fatalf("expected m2, got %v err=%v", m2, err)
+	}
+
+	// Next non-sync frame (CMD_GET_DEVICE_TIME) commits m2!
+	if err := framing.WriteClientFrame(c2, []byte{framing.CMD_GET_DEVICE_TIME}); err != nil {
+		t.Fatal(err)
+	}
+	if okResp, err := framing.ReadRadioFrame(c2); err != nil || okResp[0] != framing.RESP_CODE_OK {
+		t.Fatalf("expected RESP_CODE_OK, got %v err=%v", okResp, err)
+	}
+	_ = c2.Close()
+	time.Sleep(30 * time.Millisecond)
+
+	// Reconnect after commit -> NO_MORE_MESSAGES
+	c3, err := net.Dial("tcp", srv.ListenerAddr("deferred").String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c3.Close()
+	_ = c3.SetReadDeadline(time.Now().Add(time.Second))
+	if err := framing.WriteClientFrame(c3, []byte{framing.CMD_SYNC_NEXT_MESSAGE}); err != nil {
+		t.Fatal(err)
+	}
+	if noMore, err := framing.ReadRadioFrame(c3); err != nil || noMore[0] != framing.RESP_CODE_NO_MORE_MESSAGES {
+		t.Fatalf("expected NO_MORE_MESSAGES after commit, got %v err=%v", noMore, err)
+	}
+
+	// 2. Immediate listener (deferred_cursor_ack: false): sync m1 and immediately disconnect -> reconnect gets m2
+	imm1, err := net.Dial("tcp", srv.ListenerAddr("immediate").String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = imm1.SetReadDeadline(time.Now().Add(time.Second))
+	if err := framing.WriteClientFrame(imm1, []byte{framing.CMD_SYNC_NEXT_MESSAGE}); err != nil {
+		t.Fatal(err)
+	}
+	if f, err := framing.ReadRadioFrame(imm1); err != nil || string(f[11:]) != "m1" {
+		t.Fatalf("immediate expected m1, got %v err=%v", f, err)
+	}
+	_ = imm1.Close()
+	time.Sleep(30 * time.Millisecond)
+
+	imm2, err := net.Dial("tcp", srv.ListenerAddr("immediate").String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer imm2.Close()
+	_ = imm2.SetReadDeadline(time.Now().Add(time.Second))
+	if err := framing.WriteClientFrame(imm2, []byte{framing.CMD_SYNC_NEXT_MESSAGE}); err != nil {
+		t.Fatal(err)
+	}
+	if f, err := framing.ReadRadioFrame(imm2); err != nil || string(f[11:]) != "m2" {
+		t.Fatalf("immediate expected m2 on reconnect, got %v err=%v", f, err)
+	}
+}
+
+func TestLateSendConfirmedAckUnicastRouting(t *testing.T) {
+	radio, err := mockradio.New()
+	if err != nil {
+		t.Fatalf("failed to start radio: %v", err)
+	}
+	defer radio.Close()
+
+	listeners := []ListenerConfig{
+		{Name: "phone", Role: RoleChat, Bind: "127.0.0.1:0", CursorGroup: "phone"},
+		{Name: "laptop", Role: RoleChat, Bind: "127.0.0.1:0", CursorGroup: "laptop"},
+		{Name: "observer", Role: RoleObserver, Bind: "127.0.0.1:0", CursorGroup: "observer"},
+	}
+	srv, up, ring, harv, reg := setupM5Proxy(t, radio, listeners, 0)
+	defer srv.Close()
+	defer up.Close()
+	defer ring.Close()
+	defer harv.Close()
+
+	phone, _ := net.Dial("tcp", srv.ListenerAddr("phone").String())
+	defer phone.Close()
+	laptop, _ := net.Dial("tcp", srv.ListenerAddr("laptop").String())
+	defer laptop.Close()
+	obs, _ := net.Dial("tcp", srv.ListenerAddr("observer").String())
+	defer obs.Close()
+
+	time.Sleep(30 * time.Millisecond)
+
+	sendDM := func(c net.Conn, text string) []byte {
+		cmd := make([]byte, 13+len(text))
+		cmd[0] = framing.CMD_SEND_TXT_MSG
+		cmd[1] = 0
+		binary.LittleEndian.PutUint32(cmd[3:7], 1700000010)
+		copy(cmd[7:13], []byte{1, 2, 3, 4, 5, 6})
+		copy(cmd[13:], text)
+		if err := framing.WriteClientFrame(c, cmd); err != nil {
+			t.Fatal(err)
+		}
+		_ = c.SetReadDeadline(time.Now().Add(time.Second))
+		resp, err := framing.ReadRadioFrame(c)
+		if err != nil || len(resp) != 10 || resp[0] != framing.RESP_CODE_SENT {
+			t.Fatalf("expected 10-byte RESP_CODE_SENT, got %v err=%v", resp, err)
+		}
+		return resp[2:6]
+	}
+
+	crcPhone := sendDM(phone, "from-phone")
+	crcLaptop := sendDM(laptop, "from-laptop")
+
+	// Emit 0x82 for crcPhone -> ONLY phone must receive it
+	ackPhone := append(bytes.Clone(crcPhone), 0x20, 0x01, 0x00, 0x00)
+	if err := radio.EmitPush(framing.PUSH_CODE_SEND_CONFIRMED, ackPhone); err != nil {
+		t.Fatal(err)
+	}
+	_ = phone.SetReadDeadline(time.Now().Add(time.Second))
+	fPhone, err := framing.ReadRadioFrame(phone)
+	if err != nil || fPhone[0] != framing.PUSH_CODE_SEND_CONFIRMED || !bytes.Equal(fPhone[1:5], crcPhone) {
+		t.Fatalf("phone expected 0x82 for crcPhone, got %v err=%v", fPhone, err)
+	}
+	for _, other := range []net.Conn{laptop, obs} {
+		_ = other.SetReadDeadline(time.Now().Add(50 * time.Millisecond))
+		if f, err := framing.ReadRadioFrame(other); err == nil {
+			t.Fatalf("unexpected 0x82 leak to non-sender: %v", f)
+		}
+	}
+
+	// Emit 0x82 for crcLaptop -> ONLY laptop must receive it
+	ackLaptop := append(bytes.Clone(crcLaptop), 0x30, 0x01, 0x00, 0x00)
+	if err := radio.EmitPush(framing.PUSH_CODE_SEND_CONFIRMED, ackLaptop); err != nil {
+		t.Fatal(err)
+	}
+	_ = laptop.SetReadDeadline(time.Now().Add(time.Second))
+	fLaptop, err := framing.ReadRadioFrame(laptop)
+	if err != nil || fLaptop[0] != framing.PUSH_CODE_SEND_CONFIRMED || !bytes.Equal(fLaptop[1:5], crcLaptop) {
+		t.Fatalf("laptop expected 0x82 for crcLaptop, got %v err=%v", fLaptop, err)
+	}
+	for _, other := range []net.Conn{phone, obs} {
+		_ = other.SetReadDeadline(time.Now().Add(50 * time.Millisecond))
+		if f, err := framing.ReadRadioFrame(other); err == nil {
+			t.Fatalf("unexpected 0x82 leak to non-sender: %v", f)
+		}
+	}
+
+	// Orphaned 0x82 (unknown CRC) -> dropped, never broadcast
+	if err := radio.EmitPush(framing.PUSH_CODE_SEND_CONFIRMED, []byte{0xDE, 0xAD, 0xBE, 0xEF, 0x10, 0, 0, 0}); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []net.Conn{phone, laptop, obs} {
+		_ = c.SetReadDeadline(time.Now().Add(50 * time.Millisecond))
+		if f, err := framing.ReadRadioFrame(c); err == nil {
+			t.Fatalf("orphaned 0x82 unexpectedly broadcast: %v", f)
+		}
+	}
+
+	// Wait briefly for pushLoop to finish orphaned metric increment
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		var prom bytes.Buffer
+		_ = reg.WritePrometheus(&prom, srv.Snapshot())
+		s := prom.String()
+		if strings.Contains(s, `meshcore_send_acks_total{outcome="routed"} 2`) &&
+			strings.Contains(s, `meshcore_send_acks_total{outcome="orphaned"} 1`) {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	var prom bytes.Buffer
+	_ = reg.WritePrometheus(&prom, srv.Snapshot())
+	t.Fatalf("unexpected send_acks metrics:\n%s", prom.String())
+}
+
+func TestGetChannelReadCachingAndRBAC(t *testing.T) {
+	var pubSecret [16]byte
+	for i := range pubSecret {
+		pubSecret[i] = byte(i + 1)
+	}
+	radio, err := mockradio.New(mockradio.WithChannel(0, "Public", pubSecret))
+	if err != nil {
+		t.Fatalf("failed to start radio: %v", err)
+	}
+	defer radio.Close()
+
+	listeners := []ListenerConfig{
+		{Name: "phone", Role: RoleChat, Bind: "127.0.0.1:0", CursorGroup: "phone"},
+		{Name: "ha", Role: RoleOperator, Bind: "127.0.0.1:0", CursorGroup: "ha"},
+		{Name: "observer", Role: RoleObserver, Bind: "127.0.0.1:0", CursorGroup: "observer"},
+	}
+	srv, up, ring, harv, reg := setupM5Proxy(t, radio, listeners, 0)
+	defer srv.Close()
+	defer up.Close()
+	defer ring.Close()
+	defer harv.Close()
+
+	phone, _ := net.Dial("tcp", srv.ListenerAddr("phone").String())
+	defer phone.Close()
+	ha, _ := net.Dial("tcp", srv.ListenerAddr("ha").String())
+	defer ha.Close()
+	obs, _ := net.Dial("tcp", srv.ListenerAddr("observer").String())
+	defer obs.Close()
+
+	time.Sleep(30 * time.Millisecond)
+	radio.ClearCaptured()
+
+	// 1. Observer is STILL denied CMD_GET_CHANNEL (even when cached!)
+	_ = framing.WriteClientFrame(obs, []byte{framing.CMD_GET_CHANNEL, 0})
+	_ = obs.SetReadDeadline(time.Now().Add(time.Second))
+	if resp, err := framing.ReadRadioFrame(obs); err != nil || resp[0] != framing.RESP_CODE_DISABLED {
+		t.Fatalf("observer expected RESP_CODE_DISABLED, got %v err=%v", resp, err)
+	}
+
+	// 2. Chat hits cache for slot 0 without touching radio
+	_ = framing.WriteClientFrame(phone, []byte{framing.CMD_GET_CHANNEL, 0})
+	_ = phone.SetReadDeadline(time.Now().Add(time.Second))
+	ch0, err := framing.ReadRadioFrame(phone)
+	if err != nil || len(ch0) != 50 || ch0[0] != framing.RESP_CODE_CHANNEL_INFO || !bytes.HasPrefix(ch0[2:34], []byte("Public\x00")) {
+		t.Fatalf("unexpected cached slot 0: %v err=%v", ch0, err)
+	}
+	for _, op := range radio.ReceivedCommands() {
+		if op == framing.CMD_GET_CHANNEL {
+			t.Fatal("radio unexpectedly received CMD_GET_CHANNEL on cache hit")
+		}
+	}
+
+	// 3. Operator updates slot 1 via CMD_SET_CHANNEL -> cache updated -> chat hits cache
+	setCmd := make([]byte, 50)
+	setCmd[0] = framing.CMD_SET_CHANNEL
+	setCmd[1] = 1
+	copy(setCmd[2:34], "#m5")
+	for i := 34; i < 50; i++ {
+		setCmd[i] = 0x77
+	}
+	_ = framing.WriteClientFrame(ha, setCmd)
+	_ = ha.SetReadDeadline(time.Now().Add(time.Second))
+	if okResp, err := framing.ReadRadioFrame(ha); err != nil || okResp[0] != framing.RESP_CODE_OK {
+		t.Fatalf("CMD_SET_CHANNEL failed: %v err=%v", okResp, err)
+	}
+
+	radio.ClearCaptured()
+	_ = framing.WriteClientFrame(phone, []byte{framing.CMD_GET_CHANNEL, 1})
+	ch1, err := framing.ReadRadioFrame(phone)
+	if err != nil || len(ch1) != 50 || ch1[0] != framing.RESP_CODE_CHANNEL_INFO || !bytes.HasPrefix(ch1[2:34], []byte("#m5\x00")) {
+		t.Fatalf("expected updated cached slot 1, got %v err=%v", ch1, err)
+	}
+	for _, op := range radio.ReceivedCommands() {
+		if op == framing.CMD_GET_CHANNEL {
+			t.Fatal("radio unexpectedly received CMD_GET_CHANNEL after CMD_SET_CHANNEL cache update")
+		}
+	}
+
+	// 4. Cache miss (slot 99) forwards upstream and returns ERR_CODE_NOT_FOUND
+	_ = framing.WriteClientFrame(phone, []byte{framing.CMD_GET_CHANNEL, 99})
+	missResp, err := framing.ReadRadioFrame(phone)
+	if err != nil || missResp[0] != framing.RESP_CODE_ERR || len(missResp) < 2 || missResp[1] != framing.ERR_CODE_NOT_FOUND {
+		t.Fatalf("expected ERR_CODE_NOT_FOUND for slot 99 miss, got %v err=%v", missResp, err)
+	}
+
+	var prom bytes.Buffer
+	if err := reg.WritePrometheus(&prom, srv.Snapshot()); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(prom.String(), "meshcore_channel_cache_hits_total 2\n") {
+		t.Fatalf("expected 2 channel cache hits in metrics:\n%s", prom.String())
+	}
+}
+
+func TestOutboundEchoSelfNameFallbackAndUpdate(t *testing.T) {
+	radio, err := mockradio.New()
+	if err != nil {
+		t.Fatalf("failed to start radio: %v", err)
+	}
+	defer radio.Close()
+
+	listeners := []ListenerConfig{
+		{Name: "admin", Role: RoleAdmin, Bind: "127.0.0.1:0", CursorGroup: "admin", EchoOutbound: "none"},
+		{Name: "laptop", Role: RoleChat, Bind: "127.0.0.1:0", CursorGroup: "laptop", EchoOutbound: "channels"},
+	}
+	srv, up, ring, harv, _ := setupM5Proxy(t, radio, listeners, 0)
+	defer srv.Close()
+	defer up.Close()
+	defer ring.Close()
+	defer harv.Close()
+
+	admin, _ := net.Dial("tcp", srv.ListenerAddr("admin").String())
+	defer admin.Close()
+	laptop, _ := net.Dial("tcp", srv.ListenerAddr("laptop").String())
+	defer laptop.Close()
+	time.Sleep(20 * time.Millisecond)
+
+	// 1. Force short SELF_INFO (<59 bytes) -> fallback name "Self"
+	up.UpdateCachedSelfInfo(make([]byte, 58))
+	chCmd := make([]byte, 9)
+	chCmd[0] = framing.CMD_SEND_CHANNEL_TXT_MSG
+	chCmd[1] = 0
+	chCmd[2] = 0
+	copy(chCmd[7:], "a1")
+	_ = framing.WriteClientFrame(admin, chCmd)
+	_ = admin.SetReadDeadline(time.Now().Add(time.Second))
+	if r, err := framing.ReadRadioFrame(admin); err != nil || r[0] != framing.RESP_CODE_OK {
+		t.Fatalf("send 1 failed: %v %v", r, err)
+	}
+
+	_ = laptop.SetReadDeadline(time.Now().Add(time.Second))
+	if p, err := framing.ReadRadioFrame(laptop); err != nil || p[0] != framing.PUSH_CODE_MSG_WAITING {
+		t.Fatalf("laptop expected 0x83, got %v %v", p, err)
+	}
+	_ = framing.WriteClientFrame(laptop, []byte{framing.CMD_SYNC_NEXT_MESSAGE})
+	m1, err := framing.ReadRadioFrame(laptop)
+	if err != nil || string(m1[11:]) != "Self: a1" {
+		t.Fatalf("expected 'Self: a1', got %q err=%v", m1, err)
+	}
+	_ = framing.WriteClientFrame(laptop, []byte{framing.CMD_SYNC_NEXT_MESSAGE})
+	_, _ = framing.ReadRadioFrame(laptop)
+
+	// 2. Rename node via CMD_SET_ADVERT_NAME -> next channel echo uses new name
+	_ = framing.WriteClientFrame(admin, append([]byte{framing.CMD_SET_ADVERT_NAME}, []byte("RelayHub")...))
+	if r, err := framing.ReadRadioFrame(admin); err != nil || r[0] != framing.RESP_CODE_OK {
+		t.Fatalf("rename failed: %v %v", r, err)
+	}
+	copy(chCmd[7:], "b2")
+	_ = framing.WriteClientFrame(admin, chCmd)
+	if r, err := framing.ReadRadioFrame(admin); err != nil || r[0] != framing.RESP_CODE_OK {
+		t.Fatalf("send 2 failed: %v %v", r, err)
+	}
+	if p, err := framing.ReadRadioFrame(laptop); err != nil || p[0] != framing.PUSH_CODE_MSG_WAITING {
+		t.Fatalf("laptop expected 0x83 #2, got %v %v", p, err)
+	}
+	_ = framing.WriteClientFrame(laptop, []byte{framing.CMD_SYNC_NEXT_MESSAGE})
+	m2, err := framing.ReadRadioFrame(laptop)
+	if err != nil || string(m2[11:]) != "RelayHub: b2" {
+		t.Fatalf("expected 'RelayHub: b2', got %q err=%v", m2, err)
+	}
+}
+
+func TestHarvesterDeduplicationE2E(t *testing.T) {
+	radio, err := mockradio.New()
+	if err != nil {
+		t.Fatalf("failed to start radio: %v", err)
+	}
+	defer radio.Close()
+
+	listeners := []ListenerConfig{
+		{Name: "phone", Role: RoleChat, Bind: "127.0.0.1:0", CursorGroup: "phone"},
+	}
+	srv, up, ring, harv, reg := setupM5Proxy(t, radio, listeners, 30*time.Second)
+	defer srv.Close()
+	defer up.Close()
+	defer ring.Close()
+	defer harv.Close()
+
+	// Inject same channel message twice (different SNR and path_len, same ch/ts/text)
+	msg1 := []byte{framing.RESP_CODE_CHANNEL_MSG_RECV_V3, 24, 0, 0, 0, 0x01, 0, 50, 0, 0, 0, 'D', 'u', 'p', 'T', 'e', 's', 't'}
+	msg2 := []byte{framing.RESP_CODE_CHANNEL_MSG_RECV_V3, 8, 0, 0, 0, 0x03, 0, 50, 0, 0, 0, 'D', 'u', 'p', 'T', 'e', 's', 't'}
+	radio.QueueRawMessageFrame(msg1, true)
+	radio.QueueRawMessageFrame(msg2, true)
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		var b bytes.Buffer
+		_ = reg.WritePrometheus(&b, srv.Snapshot())
+		if strings.Contains(b.String(), "meshcore_messages_deduplicated_total 1\n") {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if ring.MessageCount() != 1 {
+		t.Fatalf("expected 1 message stored after dedup, got %d", ring.MessageCount())
+	}
+}
+
+func TestOutboundEchoSkippedWhenNoListenerOptsIn(t *testing.T) {
+	radio, err := mockradio.New()
+	if err != nil {
+		t.Fatalf("failed to start radio: %v", err)
+	}
+	defer radio.Close()
+
+	listeners := []ListenerConfig{
+		{Name: "phone", Role: RoleChat, Bind: "127.0.0.1:0", CursorGroup: "phone"}, // default "none"
+		{Name: "ha", Role: RoleOperator, Bind: "127.0.0.1:0", CursorGroup: "ha", EchoOutbound: "none"},
+	}
+	srv, up, ring, harv, reg := setupM5Proxy(t, radio, listeners, 0)
+	defer srv.Close()
+	defer up.Close()
+	defer ring.Close()
+	defer harv.Close()
+
+	phone, _ := net.Dial("tcp", srv.ListenerAddr("phone").String())
+	defer phone.Close()
+	time.Sleep(20 * time.Millisecond)
+
+	// Send channel text
+	chCmd := make([]byte, 12)
+	chCmd[0] = framing.CMD_SEND_CHANNEL_TXT_MSG
+	chCmd[1] = 0
+	chCmd[2] = 0
+	copy(chCmd[7:], "hello")
+	_ = framing.WriteClientFrame(phone, chCmd)
+	_ = phone.SetReadDeadline(time.Now().Add(time.Second))
+	if r, err := framing.ReadRadioFrame(phone); err != nil || r[0] != framing.RESP_CODE_OK {
+		t.Fatalf("expected RESP_CODE_OK, got %v %v", r, err)
+	}
+
+	// Send DM text
+	dmCmd := make([]byte, 18)
+	dmCmd[0] = framing.CMD_SEND_TXT_MSG
+	dmCmd[1] = 0
+	copy(dmCmd[7:13], []byte{1, 2, 3, 4, 5, 6})
+	copy(dmCmd[13:], "hello")
+	_ = framing.WriteClientFrame(phone, dmCmd)
+	if r, err := framing.ReadRadioFrame(phone); err != nil || r[0] != framing.RESP_CODE_SENT {
+		t.Fatalf("expected RESP_CODE_SENT, got %v %v", r, err)
+	}
+
+	if ring.MessageCount() != 0 {
+		t.Fatalf("expected 0 WAL/ring entries when no listener opts into echo, got %d", ring.MessageCount())
+	}
+	var prom bytes.Buffer
+	if err := reg.WritePrometheus(&prom, srv.Snapshot()); err != nil {
+		t.Fatal(err)
+	}
+	out := prom.String()
+	if !strings.Contains(out, `meshcore_outbound_echoes_total{kind="channel"} 0`) ||
+		!strings.Contains(out, `meshcore_outbound_echoes_total{kind="dm"} 0`) {
+		t.Fatalf("expected 0 outbound echoes in metrics:\n%s", out)
 	}
 }

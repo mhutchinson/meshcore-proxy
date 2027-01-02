@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"hash/fnv"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -46,6 +47,7 @@ type Server struct {
 
 	evictedConnections atomic.Int64
 	abortedStreams     atomic.Int64
+	ackCounter         atomic.Uint32
 
 	queue *sramQueue
 
@@ -160,7 +162,7 @@ func New(opts ...Option) (*Server, error) {
 			[]byte("Charlie (M0CCC)"),
 		},
 		deviceInfo: []byte{framing.RESP_CODE_DEVICE_INFO, 0x03, 0x01, 0x08, 0x00, 0x00, 0x00, 0x00, 'M', 'e', 's', 'h', 'C', 'o', 'r', 'e'},
-		selfInfo:   []byte{framing.RESP_CODE_SELF_INFO, 'M', 'O', 'C', 'K', '-', 'R', 'A', 'D', 'I', 'O', 0x00, 0x11, 0x22, 0x33},
+		selfInfo:   defaultSelfInfo("MOCK-RADIO"),
 	}
 
 	for _, opt := range opts {
@@ -201,7 +203,7 @@ func NewWithAddr(addr string, opts ...Option) (*Server, error) {
 			[]byte("Charlie (M0CCC)"),
 		},
 		deviceInfo: []byte{framing.RESP_CODE_DEVICE_INFO, 0x03, 0x01, 0x08, 0x00, 0x00, 0x00, 0x00, 'M', 'e', 's', 'h', 'C', 'o', 'r', 'e'},
-		selfInfo:   []byte{framing.RESP_CODE_SELF_INFO, 'M', 'O', 'C', 'K', '-', 'R', 'A', 'D', 'I', 'O', 0x00, 0x11, 0x22, 0x33},
+		selfInfo:   defaultSelfInfo("MOCK-RADIO"),
 	}
 
 	for _, opt := range opts {
@@ -610,20 +612,48 @@ func (s *Server) setChannelInfo(idx byte, name []byte, secret []byte) bool {
 	return true
 }
 
+func defaultSelfInfo(name string) []byte {
+	frame := make([]byte, 58+len(name))
+	frame[0] = framing.RESP_CODE_SELF_INFO
+	frame[1] = 1  // adv_type
+	frame[2] = 22 // tx_power
+	frame[3] = 22 // max_tx_power
+	for i := 4; i < 36; i++ {
+		frame[i] = byte(i)
+	}
+	binary.LittleEndian.PutUint32(frame[48:52], 869525) // freq kHz
+	binary.LittleEndian.PutUint32(frame[52:56], 250000) // bw Hz
+	frame[56] = 11                                    // sf
+	frame[57] = 5                                     // cr
+	copy(frame[58:], name)
+	return frame
+}
+
+func (s *Server) nextAckTag(cmd []byte) uint32 {
+	seq := s.ackCounter.Add(1)
+	h := fnv.New32a()
+	_, _ = h.Write(cmd)
+	tag := h.Sum32() ^ (seq * 0x9e3779b9)
+	if tag == 0 {
+		tag = seq
+	}
+	if tag == 0 {
+		tag = 1
+	}
+	return tag
+}
+
 func (s *Server) setAdvertName(name string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if len(s.selfInfo) >= 57 {
-		updated := make([]byte, 57+len(name))
-		copy(updated, s.selfInfo[:57])
-		copy(updated[57:], name)
+	if len(s.selfInfo) >= 58 {
+		updated := make([]byte, 58+len(name))
+		copy(updated, s.selfInfo[:58])
+		copy(updated[58:], name)
 		s.selfInfo = updated
 		return
 	}
-	updated := make([]byte, 1+len(name))
-	updated[0] = framing.RESP_CODE_SELF_INFO
-	copy(updated[1:], name)
-	s.selfInfo = updated
+	s.selfInfo = defaultSelfInfo(name)
 }
 
 // ClearAdvertPaths clears the volatile 16-entry SRAM advert_paths table (simulating reboot).

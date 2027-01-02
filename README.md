@@ -1,6 +1,6 @@
 # meshcore-proxy
 
-**Share one Wi-Fi [MeshCore](https://meshcore.co.uk) companion radio across your phones, tablets, smart home, and other TCP clients at the same time — without extra radios, extra antennas, or missed messages.**
+**Share one Wi-Fi [MeshCore](https://meshcore.co.uk) companion radio across your phones, tablets, smart home, and other TCP clients at the same time, without extra radios, extra antennas, or missed messages.**
 
 ---
 
@@ -46,15 +46,15 @@ If you have a well-placed outdoor antenna and a Wi-Fi MeshCore companion radio, 
 
 ### What Can Share the Same Radio?
 Any MeshCore client that supports connecting over **Wi-Fi / TCP (`IP:port`)**:
-* **Official MeshCore mobile apps** on [Android (Google Play)](https://play.google.com/store/apps/details?id=net.liamcottle.meshcore) and [iPhone / iPad (App Store)](https://apps.apple.com/app/meshcore/id6736569107) — connect multiple phones or tablets at once
+* **Official MeshCore mobile apps** on [Android (Google Play)](https://play.google.com/store/apps/details?id=net.liamcottle.meshcore) and [iPhone / iPad (App Store)](https://apps.apple.com/app/meshcore/id6736569107): connect multiple phones or tablets at once
 * **[Home Assistant (`meshcore-ha`)](https://github.com/meshcore-dev/meshcore-ha)** for home automations, notifications, and live maps
 * **Bridges, TUIs, and monitoring tools**, such as [meshcore-mqtt](https://github.com/ipnet-mesh/meshcore-mqtt), terminal clients, or Prometheus/Grafana dashboards
 
-*(Note: The browser-based MeshCore web client only supports Bluetooth and USB serial — browsers cannot open raw TCP sockets to an IP address — so it cannot connect through a TCP proxy.)*
+*(Note: The browser-based MeshCore web client only supports Bluetooth and USB serial (browsers cannot open raw TCP sockets to an IP address), so it cannot connect through a TCP proxy.)*
 
 ### Why This Matters
 * **One radio, one antenna.** Put your effort into a single good outdoor antenna and radio instead of juggling duplicate hardware and coax runs.
-* **No missed messages.** `meshcore-proxy` saves incoming mesh messages to disk (5,000 messages by default) and keeps track of where each app left off. If your phone is offline for hours, it catches up on every message as soon as you open the app — without taking anything away from Home Assistant.
+* **No missed messages.** `meshcore-proxy` saves incoming mesh messages to disk (5,000 messages by default) and keeps track of where each app left off. If your phone is offline for hours, it catches up on every message as soon as you open the app, without taking anything away from Home Assistant.
 * **Zero disconnect fights.** Open your phone app, check your tablet, and keep Home Assistant running 24/7 without any of them kicking the others off.
 * **Safe separation by port.** Give phones everyday chat access on port `5000`, Home Assistant operator access on port `5001`, read-only monitors port `5002`, and keep sensitive radio admin controls (like rebooting or factory-resetting) tucked away on a local-only admin port (`5003`).
 
@@ -120,6 +120,8 @@ storage:
   # Use "/data" inside Docker, or a host path like "/var/lib/meshcore-proxy" when running natively.
   dir: "/data"
   ring_buffer_capacity: 5000
+  # Optional received message deduplication window (e.g. "30s"). Default "0s" (disabled).
+  # dedup_window: "0s"
 
 logging:
   level: "info"   # debug, info, warn, error
@@ -134,6 +136,8 @@ listeners:
     bind: "0.0.0.0:5000"
     cursor_group: "phone"
     replay_rx_log_on_sync: true
+    echo_outbound: "none"       # "none" (default), "channels", or "all"
+    deferred_cursor_ack: true   # true (default) for at-least-once sync; false for advance-on-write
 
   - name: "home-assistant"
     role: "operator"
@@ -155,7 +159,7 @@ listeners:
     allow_factory_reset: false
 ```
 
-*(Tip: Give each device or app its own listener entry with its own `cursor_group` so each one gets its own complete copy of incoming messages. For example, if you have two phones, add a second `chat` listener on port `5004` with `cursor_group: "phone-2"`.)*
+*(Tip: Give each device or app its own listener entry with its own `cursor_group` so each one gets its own complete copy of incoming messages. For example, if you have two phones, add a second `chat` listener on port `5004` with `cursor_group: "phone-2"`. Set `echo_outbound` to `"channels"` or `"all"` if you want listeners to see messages sent from other cursor groups, and set `storage.dedup_window` (for example `"30s"`) to suppress duplicate RF deliveries.)*
 
 ---
 
@@ -167,11 +171,14 @@ Point `meshcore-ha` (`v3.0.5+`) at the **`operator`** listener (default `:5001`)
 
 ## Tested Firmware & Clients Log
 
-This is not a formal compatibility matrix — just a running log of the exact MeshCore firmware and hardware this proxy is actually run against day-to-day. If your radio firmware is much older or much newer than the latest entry below, treat it as uncharted waters (and feel free to open an issue if protocol changes break anything).
+This is not a formal compatibility matrix, just a running log of the exact MeshCore firmware and hardware this proxy is actually run against day-to-day. If your radio firmware is much older or much newer than the latest entry below, treat it as uncharted waters (and feel free to open an issue if protocol changes break anything).
 
 | Date | `meshcore-proxy` | Radio Hardware | MeshCore Firmware | Clients Verified |
 | :--- | :--- | :--- | :--- | :--- |
 | 2026-11-23 | `v0.1.0` | Seeed Studio XIAO ESP32-S3 + Wio-SX1262 (`companion_radio_wifi`) | `v1.18.0-81dbae5` (protocol v14) | MeshCore mobile app (Android/iOS), `meshcore-ha` `v3.0.5` |
+| 2026-12-31 | `v0.2.0-rc1` | Seeed Studio XIAO ESP32-S3 + Wio-SX1262 (`companion_radio_wifi`) | `v1.18.0-81dbae5` (protocol v14) | MeshCore mobile app (Android/iOS), `meshcore-ha` `v3.0.5` |
+
+**Live Soak (`v0.2.0-rc1`)**: Verified over a continuous 37h+ soak against a physical ESP32 companion radio with concurrent `meshcore-ha` and mobile clients (`0` restarts, `0` storage errors, `12` upstream Wi-Fi reconnects recovered in ~2.5s, `912` cached advert paths, `200` channel cache hits, and flat ~10.6 MiB RAM usage).
 
 ---
 
@@ -185,15 +192,15 @@ For developers, integrators, and power users who want to understand the wire-lev
 3. **Interleaved Handshake Resets**: `CMD_APP_START` (`0x01`) resets `_iter_started = false` in `MyMesh.cpp`, aborting any active `CMD_GET_CONTACTS` (`0x04`) stream mid-flight.
 
 ### Core Proxy Mechanisms
-1. **Protocol-Faithful Wire Multiplexing**: Preserves MeshCore's 3-byte framed protocol (`<` App -> Radio, `>` Radio -> App) byte-for-byte. Synchronous replies (`0x00..0x7F`) route strictly to the requesting client; asynchronous pushes (`0x80..0xFF`) broadcast to all connected clients. Raw `PUSH_CODE_MSG_WAITING` (`0x83`) alerts are intercepted by the harvester, and synthesized notifications are dispatched post-commit only to clients with unread messages.
+1. **Protocol-Faithful Wire Multiplexing**: Preserves MeshCore's 3-byte framed protocol (`<` App -> Radio, `>` Radio -> App) byte-for-byte. Synchronous replies (`0x00..0x7F`) route strictly to the requesting client. Raw `PUSH_CODE_MSG_WAITING` (`0x83`) alerts are intercepted by the harvester, with synthesized notifications dispatched post-commit only to clients with eligible unread messages. `PUSH_CODE_SEND_CONFIRMED` (`0x82`) delivery ACKs are matched by `ack_crc` from `RESP_CODE_SENT` (`6`) and unicast strictly to the originating live `CMD_SEND_TXT_MSG` (`2`) session, dropping orphaned confirmations instead of broadcasting them to `observer` or unrelated sessions. All other asynchronous pushes (`0x80..0xFF`) broadcast to connected clients.
 2. **Upstream Transaction Serializer**: Serializes upstream commands through a strict FIFO queue (default timeout: 5s). Multi-frame streams like `CMD_GET_CONTACTS` hold the lock until `RESP_CODE_END_OF_CONTACTS`, draining residual frames if a client disconnects mid-stream.
-3. **Handshake Virtualization & Protocol V3 Pinning**: Caches `CMD_DEVICE_QUERY` (`22`) and `CMD_APP_START` (`1`) on startup and serves all downstream handshakes from cache, eliminating `_iter_started` resets and protocol version downgrades.
-4. **Virtual Message Replay Queue**: Harvests the radio's offline queue into an `fsync`-backed on-disk ring buffer (`messages.jsonl`, default 5,000 messages) with monotonic sequence IDs and per-`cursor_group` persistent cursors (`cursors.json`).
+3. **Handshake Virtualization, Protocol V3 Pinning & Channel Read Cache**: Caches `CMD_DEVICE_QUERY` (`22`) and `CMD_APP_START` (`1`) on startup and serves all downstream handshakes from cache, eliminating `_iter_started` resets and protocol version downgrades. Also probes and caches `CMD_GET_CHANNEL` (`31`) (`RESP_CODE_CHANNEL_INFO` `18`) payloads in memory on startup and reconnect, serving post-RBAC cache hits to `chat`, `operator`, and `admin` clients (`observer` still receives `RESP_CODE_DISABLED` `15`), updating on `CMD_SET_CHANNEL` (`32`), and clearing/re-probing on `CMD_FACTORY_RESET` (`51`).
+4. **Virtual Message Replay Queue, Deferred Cursors, Outbound Echo & Dedup**: Harvests the radio's offline queue into an `fsync`-backed on-disk ring buffer (`messages.jsonl`, default 5,000 messages) with monotonic sequence IDs and per-`cursor_group` persistent cursors (`cursors.json`). By default (`deferred_cursor_ack: true`), delivered entries stay uncommitted until the client sends its next valid frame for at-least-once delivery across mid-sync disconnects (set `deferred_cursor_ack: false` for immediate advance-on-write). Listeners can opt into cross-client outbound echoes via `echo_outbound` (`none` default, `channels`, or `all`), synthesizing `RESP_CODE_CHANNEL_MSG_RECV_V3` (`17`) and plain-text (`txt_type == 0`) `RESP_CODE_CONTACT_MSG_RECV_V3` (`16`) frames while suppressing self-echoes via `origin_cursor_group`. Setting `storage.dedup_window` (default `"0s"`, disabled) enables a bounded 512-entry Harvester TTL cache after `0x88` RX correlation, normalizing V1/V3 contact and channel frames to suppress duplicate RF deliveries.
 5. **Multi-Port Role-Based Access Control (RBAC)**:
 
 | Listener Role | Default Port | Permitted Opcodes | Typical Consumer |
 | :--- | :--- | :--- | :--- |
-| **`chat`** | `:5000` | Read-only opcodes + channel info (`CMD_GET_CHANNEL`) + Text messaging & discovery (`CMD_SEND_TXT_MSG`, `CMD_SEND_CHANNEL_TXT_MSG`, `CMD_SEND_SELF_ADVERT`) | MeshCore Mobile / Web Apps |
+| **`chat`** | `:5000` | Read-only opcodes + channel info (`CMD_GET_CHANNEL`) + Text messaging & discovery (`CMD_SEND_TXT_MSG`, `CMD_SEND_CHANNEL_TXT_MSG`, `CMD_SEND_SELF_ADVERT`) | MeshCore Mobile / TCP Chat Apps |
 | **`operator`**| `:5001` | `chat` opcodes + Contact & time synchronization (`CMD_SET_DEVICE_TIME`, `CMD_ADD_UPDATE_CONTACT`, `CMD_SET_CHANNEL`) | Home Assistant (`meshcore-ha`) |
 | **`observer`**| `:5002` | Strictly read-only opcodes that do not expose secrets (`CMD_GET_CONTACTS`, `CMD_SYNC_NEXT_MESSAGE`, `CMD_GET_STATS`); `CMD_GET_CHANNEL` is excluded because it returns channel PSKs | Metrics Exporters & Dashboards |
 | **`admin`** | `:5003` | Full access (`1..66`), with private key export and factory reset guarded by explicit opt-in | Configuration & Maintenance Tools |
@@ -248,6 +255,10 @@ just run --config config.yaml
 | `meshcore_rf_channel_packets_total{status}` | Counter | Over-the-air `GRP_TXT`/`GRP_DATA` packets classified by `known` vs `unknown` channel hash |
 | `meshcore_rf_distinct_channel_hashes{status}` | Gauge | Distinct observed 1-byte channel hashes since startup (`known` vs `unknown`) |
 | `meshcore_path_store_contacts` / `meshcore_advert_path_queries_total{result}` | Gauge / Counter | Cached advert paths in `paths.json` and `CMD_GET_ADVERT_PATH` cache hit/miss counts |
+| `meshcore_outbound_echoes_total{kind}` | Counter | Synthesized outbound message echoes committed to the ring buffer (`channel`, `dm`) |
+| `meshcore_send_acks_total{outcome}` | Counter | `PUSH_CODE_SEND_CONFIRMED` (`0x82`) delivery ACKs by routing outcome (`routed`, `orphaned`) |
+| `meshcore_channel_cache_hits_total` | Counter | `CMD_GET_CHANNEL` (`31`) requests served from the upstream channel cache |
+| `meshcore_messages_deduplicated_total` | Counter | Duplicate received messages suppressed by the Harvester `dedup_window` |
 | `meshcore_storage_errors_total` | Counter | Disk persistence errors (alert on any non-zero increase) |
 
 Import the ready-to-use Grafana dashboard from [deploy/grafana/meshcore-proxy-dashboard.json](deploy/grafana/meshcore-proxy-dashboard.json) to visualize link health, channel hash discovery, harvested messages, client cursors, RBAC activity, and radio command latency.
@@ -282,7 +293,7 @@ Import the ready-to-use Grafana dashboard from [deploy/grafana/meshcore-proxy-da
   * `write_timeout`: Socket stalled past the 5-second write deadline (common during mobile sleep).
   * `push_queue_overflow`: More than 64 unacknowledged push frames queued on a stalled socket.
   * `shutdown`: Proxy process shutdown or restart.
-* **Data safety**: Every listener's named cursor persists on disk (`cursors.json`) and advances only after a frame is successfully written to the socket (`advance-on-write`). Any messages received while a phone was asleep are automatically replayed (with correlated `0x88` repeater paths) when it reconnects.
+* **Data safety**: Every listener's named cursor persists on disk (`cursors.json`). By default (`deferred_cursor_ack: true`), the proxy holds the delivered sequence ID pending and commits the cursor monotonically only when the client sends its next valid frame, giving at-least-once delivery across mid-sync disconnects (set `deferred_cursor_ack: false` to restore immediate advance-on-write after the socket write). Any messages received while a phone was asleep are automatically replayed (with correlated `0x88` repeater paths) when it reconnects.
 
 ### 5. Home Assistant database bloat (`meshcore_raw_event`)
 On busy meshes, `meshcore-ha` fires a `meshcore_raw_event` for every received RF packet. Exclude it from Home Assistant's `recorder` in `configuration.yaml` to avoid SD card wear and SQLite/MariaDB bloat:
@@ -302,8 +313,9 @@ recorder:
 | **[M2](docs/milestones/milestone-02.md)** | `0x88` LoRa RF decoder, persistent `paths.json` advert path cache (`CMD_GET_ADVERT_PATH` `42`), and offline message path replay | Complete |
 | **[M3](docs/milestones/milestone-03.md)** | Zero-dependency Prometheus `/metrics`, `/healthz` & `/readyz` probes, `--healthcheck`, `log/slog` JSON logging, and Docker packaging | Complete |
 | **[M4](docs/milestones/milestone-04.md)** | Handshake push filtering, drain-on-cancel recovery, strict YAML validation, WAL `fsync`, debounced `PathStore`, RBAC hardening, and 39h+ ESP32 soak | Complete |
-| **M5** | USB Serial transport (`/dev/ttyUSB0`, `/dev/ttyACM0`) with auto-baud detection | Planned |
+| **[M5](docs/milestones/milestone-05.md)** | Protocol UX & delivery hardening (`SELF_INFO` offset 58 fix, `echo_outbound`, `deferred_cursor_ack`, `0x82` unicast ACK routing, `CMD_GET_CHANNEL` cache, `dedup_window`, M5 metrics) | Complete |
 | **M6** | Native Home Assistant Supervisor Add-on packaging | Planned |
+| **M7** | USB Serial transport (`/dev/ttyUSB0`, `/dev/ttyACM0`) with auto-baud detection | Planned |
 
 ---
 
@@ -316,6 +328,8 @@ Detailed technical specifications and delivery milestones are documented in the 
 * [docs/milestones/milestone-02.md](docs/milestones/milestone-02.md): Milestone 2 Delivery Plan (Complete).
 * [docs/milestones/milestone-03.md](docs/milestones/milestone-03.md): Milestone 3 Delivery Plan (Complete).
 * [docs/milestones/milestone-04.md](docs/milestones/milestone-04.md): Milestone 4 Delivery Plan (Complete).
+* [docs/milestones/milestone-05.md](docs/milestones/milestone-05.md): Milestone 5 Delivery Plan (Complete).
+* [CHANGELOG.md](CHANGELOG.md): Release history and version notes.
 * [AGENTS.md](AGENTS.md): Development contracts and invariants for automated contributors.
 * [CONTRIBUTING.md](CONTRIBUTING.md) & [SECURITY.md](SECURITY.md): Contributor workflow and security model.
 

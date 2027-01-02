@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"strings"
 	"sync"
 	"time"
 
@@ -48,6 +49,7 @@ type Client struct {
 	cachedDeviceInfo []byte
 	cachedSelfInfo   []byte
 	channelHashes    map[byte]uint8
+	cachedChannels   map[byte][]byte
 
 	txMu     sync.Mutex
 	activeTx *activeTransaction
@@ -56,6 +58,7 @@ type Client struct {
 type activeTransaction struct {
 	cmd     []byte
 	frameCh chan []byte
+	onResp  func([]byte)
 }
 
 // Option configures Client parameters.
@@ -224,8 +227,8 @@ func (c *Client) runSession(conn net.Conn) error {
 		return err
 	}
 
-	// Handshake Step 3: Probe configured channel slots without retaining PSK secrets.
-	channelHashes, err := c.probeChannelHashes(conn, devInfo)
+	// Handshake Step 3: Probe configured channel slots (caching CHANNEL_INFO and 1-byte secret hashes).
+	channelHashes, cachedChannels, err := c.probeChannels(conn, devInfo)
 	if err != nil {
 		return err
 	}
@@ -244,6 +247,7 @@ func (c *Client) runSession(conn net.Conn) error {
 	c.cachedDeviceInfo = devInfo
 	c.cachedSelfInfo = selfInfo
 	c.channelHashes = channelHashes
+	c.cachedChannels = cachedChannels
 	knownHashes := collectChannelHashesLocked(channelHashes)
 	c.readyOnce.Do(func() {
 		close(c.readyCh)
@@ -327,10 +331,11 @@ func collectChannelHashesLocked(m map[byte]uint8) []uint8 {
 	return hashes
 }
 
-func (c *Client) probeChannelHashes(conn net.Conn, devInfo []byte) (map[byte]uint8, error) {
+func (c *Client) probeChannels(conn net.Conn, devInfo []byte) (map[byte]uint8, map[byte][]byte, error) {
 	slotHashes := make(map[byte]uint8)
+	slotChannels := make(map[byte][]byte)
 	if len(devInfo) < 4 {
-		return slotHashes, nil
+		return slotHashes, slotChannels, nil
 	}
 	maxChannels := int(devInfo[3])
 	if maxChannels > maxProbedChannels {
@@ -339,11 +344,11 @@ func (c *Client) probeChannelHashes(conn net.Conn, devInfo []byte) (map[byte]uin
 	for idx := 0; idx < maxChannels; idx++ {
 		_ = conn.SetDeadline(time.Now().Add(c.commandTimeout))
 		if err := framing.WriteClientFrame(conn, []byte{framing.CMD_GET_CHANNEL, byte(idx)}); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		frame, err := c.readChannelProbeFrame(conn)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if frame[0] == framing.RESP_CODE_ERR {
 			if len(frame) >= 2 && frame[1] == framing.ERR_CODE_UNSUPPORTED_CMD {
@@ -351,12 +356,15 @@ func (c *Client) probeChannelHashes(conn net.Conn, devInfo []byte) (map[byte]uin
 			}
 			continue
 		}
+		if frame[0] == framing.RESP_CODE_CHANNEL_INFO && len(frame) >= 2 {
+			slotChannels[frame[1]] = bytes.Clone(frame)
+		}
 		if len(frame) >= 50 && (!isAllZero(frame[2:34]) || !isAllZero(frame[34:50])) {
 			sum := sha256.Sum256(frame[34:50])
 			slotHashes[frame[1]] = sum[0]
 		}
 	}
-	return slotHashes, nil
+	return slotHashes, slotChannels, nil
 }
 
 func (c *Client) readChannelProbeFrame(conn net.Conn) ([]byte, error) {
@@ -425,6 +433,9 @@ func (c *Client) readerLoop(conn net.Conn) error {
 		c.mu.Unlock()
 
 		if tx != nil {
+			if tx.onResp != nil {
+				tx.onResp(frame)
+			}
 			select {
 			case tx.frameCh <- frame:
 			case <-c.ctx.Done():
@@ -508,6 +519,52 @@ func (c *Client) UpdateCachedSelfInfo(payload []byte) {
 	c.cachedSelfInfo = bytes.Clone(payload)
 }
 
+// SelfName returns the cached local node display name from RESP_CODE_SELF_INFO (offset 58),
+// or "" if unavailable or shorter than 59 bytes.
+func (c *Client) SelfName() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.cachedSelfInfo) < 59 {
+		return ""
+	}
+	return strings.TrimRight(string(c.cachedSelfInfo[58:]), "\x00")
+}
+
+// CachedChannel returns a cloned cached RESP_CODE_CHANNEL_INFO (18) frame for channel_idx.
+func (c *Client) CachedChannel(idx byte) ([]byte, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	frame, ok := c.cachedChannels[idx]
+	if !ok || len(frame) == 0 {
+		return nil, false
+	}
+	return bytes.Clone(frame), true
+}
+
+// SetCachedChannel stores a cloned RESP_CODE_CHANNEL_INFO (18) frame for channel_idx.
+func (c *Client) SetCachedChannel(idx byte, resp []byte) {
+	if len(resp) < 2 || resp[0] != framing.RESP_CODE_CHANNEL_INFO {
+		return
+	}
+	c.mu.Lock()
+	if c.cachedChannels == nil {
+		c.cachedChannels = make(map[byte][]byte)
+	}
+	c.cachedChannels[idx] = bytes.Clone(resp)
+	c.mu.Unlock()
+}
+
+// ClearChannelCache clears cached channel info frames and channel hashes.
+func (c *Client) ClearChannelCache() {
+	c.mu.Lock()
+	c.cachedChannels = make(map[byte][]byte)
+	c.channelHashes = make(map[byte]uint8)
+	c.mu.Unlock()
+	if c.metrics != nil {
+		c.metrics.SetKnownChannelHashes(nil)
+	}
+}
+
 // KnownChannelHashes returns a copy of the slotIndex -> 1-byte SHA-256 secret hash map.
 func (c *Client) KnownChannelHashes() map[byte]uint8 {
 	c.mu.Lock()
@@ -519,7 +576,7 @@ func (c *Client) KnownChannelHashes() map[byte]uint8 {
 	return out
 }
 
-func (c *Client) updateChannelHashFromSetCmd(cmd []byte) {
+func (c *Client) updateChannelFromSetCmd(cmd []byte) {
 	if len(cmd) < 50 {
 		return
 	}
@@ -531,15 +588,23 @@ func (c *Client) updateChannelHashFromSetCmd(cmd []byte) {
 		hash = sum[0]
 	}
 
+	channelInfo := make([]byte, 50)
+	channelInfo[0] = framing.RESP_CODE_CHANNEL_INFO
+	copy(channelInfo[1:50], cmd[1:50])
+
 	c.mu.Lock()
 	if c.channelHashes == nil {
 		c.channelHashes = make(map[byte]uint8)
+	}
+	if c.cachedChannels == nil {
+		c.cachedChannels = make(map[byte][]byte)
 	}
 	if empty {
 		delete(c.channelHashes, slotIdx)
 	} else {
 		c.channelHashes[slotIdx] = hash
 	}
+	c.cachedChannels[slotIdx] = channelInfo
 	knownHashes := collectChannelHashesLocked(c.channelHashes)
 	c.mu.Unlock()
 
@@ -568,6 +633,13 @@ func isHandshakeMutatingCommand(opcode byte) bool {
 // Execute dispatches a single-frame synchronous command through the FIFO transaction serializer.
 // If the upstream transport is disconnected, it immediately synthesizes [RESP_CODE_ERR] without blocking.
 func (c *Client) Execute(ctx context.Context, cmd []byte) ([]byte, error) {
+	return c.ExecuteWithHook(ctx, cmd, nil)
+}
+
+// ExecuteWithHook dispatches a single-frame synchronous command through the FIFO transaction
+// serializer, invoking onResp synchronously inside readerLoop when the reply arrives (before
+// subsequent radio push frames are read from the wire).
+func (c *Client) ExecuteWithHook(ctx context.Context, cmd []byte, onResp func(resp []byte)) ([]byte, error) {
 	start := time.Now()
 	c.txMu.Lock()
 	defer c.txMu.Unlock()
@@ -583,11 +655,15 @@ func (c *Client) Execute(ctx context.Context, cmd []byte) ([]byte, error) {
 		return resp, nil
 	}
 
-	resp, err := c.executeLocked(ctx, conn, cmd)
+	resp, err := c.executeLocked(ctx, conn, cmd, onResp)
 	c.recordCommandMetric(cmd, resp, err, time.Since(start))
 	if err == nil && len(resp) > 0 && resp[0] == framing.RESP_CODE_OK && len(cmd) > 0 {
 		if cmd[0] == framing.CMD_SET_CHANNEL && len(cmd) >= 50 {
-			c.updateChannelHashFromSetCmd(cmd)
+			c.updateChannelFromSetCmd(cmd)
+		}
+		if cmd[0] == framing.CMD_FACTORY_RESET {
+			c.ClearChannelCache()
+			c.refreshChannelsLocked(ctx)
 		}
 		if isHandshakeMutatingCommand(cmd[0]) {
 			c.refreshHandshakeLocked(ctx)
@@ -610,14 +686,14 @@ func (c *Client) recordCommandMetric(cmd []byte, resp []byte, err error, dur tim
 	c.metrics.RecordUpstreamCommand(cmd[0], status, dur)
 }
 
-func (c *Client) executeLocked(ctx context.Context, conn net.Conn, cmd []byte) ([]byte, error) {
+func (c *Client) executeLocked(ctx context.Context, conn net.Conn, cmd []byte, onResp func([]byte)) ([]byte, error) {
 	frameCh := make(chan []byte, 8)
 	c.mu.Lock()
 	if !c.connected || c.conn != conn {
 		c.mu.Unlock()
 		return []byte{framing.RESP_CODE_ERR}, nil
 	}
-	c.activeTx = &activeTransaction{cmd: bytes.Clone(cmd), frameCh: frameCh}
+	c.activeTx = &activeTransaction{cmd: bytes.Clone(cmd), frameCh: frameCh, onResp: onResp}
 	c.mu.Unlock()
 
 	defer func() {
@@ -672,7 +748,7 @@ func (c *Client) refreshHandshakeLocked(ctx context.Context) {
 		return
 	}
 
-	if devInfo, err := c.executeLocked(ctx, conn, []byte{framing.CMD_DEVICE_QUERY, 3}); err == nil && len(devInfo) > 0 && devInfo[0] == framing.RESP_CODE_DEVICE_INFO {
+	if devInfo, err := c.executeLocked(ctx, conn, []byte{framing.CMD_DEVICE_QUERY, 3}, nil); err == nil && len(devInfo) > 0 && devInfo[0] == framing.RESP_CODE_DEVICE_INFO {
 		c.mu.Lock()
 		c.cachedDeviceInfo = devInfo
 		c.mu.Unlock()
@@ -686,10 +762,57 @@ func (c *Client) refreshHandshakeLocked(ctx context.Context) {
 		return
 	}
 
-	if selfInfo, err := c.executeLocked(ctx, conn, []byte{framing.CMD_APP_START, 1, 'p', 'r', 'o', 'x', 'y', 0}); err == nil && len(selfInfo) > 0 && selfInfo[0] == framing.RESP_CODE_SELF_INFO {
+	if selfInfo, err := c.executeLocked(ctx, conn, []byte{framing.CMD_APP_START, 1, 'p', 'r', 'o', 'x', 'y', 0}, nil); err == nil && len(selfInfo) > 0 && selfInfo[0] == framing.RESP_CODE_SELF_INFO {
 		c.mu.Lock()
 		c.cachedSelfInfo = selfInfo
 		c.mu.Unlock()
+	}
+}
+
+func (c *Client) refreshChannelsLocked(ctx context.Context) {
+	c.mu.Lock()
+	conn := c.conn
+	connected := c.connected
+	devInfo := c.cachedDeviceInfo
+	c.mu.Unlock()
+	if !connected || conn == nil || len(devInfo) < 4 {
+		return
+	}
+	maxChannels := int(devInfo[3])
+	if maxChannels > maxProbedChannels {
+		maxChannels = maxProbedChannels
+	}
+
+	slotHashes := make(map[byte]uint8)
+	slotChannels := make(map[byte][]byte)
+	for idx := 0; idx < maxChannels; idx++ {
+		frame, err := c.executeLocked(ctx, conn, []byte{framing.CMD_GET_CHANNEL, byte(idx)}, nil)
+		if err != nil || len(frame) == 0 {
+			return
+		}
+		if frame[0] == framing.RESP_CODE_ERR {
+			if len(frame) >= 2 && frame[1] == framing.ERR_CODE_UNSUPPORTED_CMD {
+				break
+			}
+			continue
+		}
+		if frame[0] == framing.RESP_CODE_CHANNEL_INFO && len(frame) >= 2 {
+			slotChannels[frame[1]] = bytes.Clone(frame)
+		}
+		if len(frame) >= 50 && (!isAllZero(frame[2:34]) || !isAllZero(frame[34:50])) {
+			sum := sha256.Sum256(frame[34:50])
+			slotHashes[frame[1]] = sum[0]
+		}
+	}
+
+	c.mu.Lock()
+	c.channelHashes = slotHashes
+	c.cachedChannels = slotChannels
+	knownHashes := collectChannelHashesLocked(slotHashes)
+	c.mu.Unlock()
+
+	if c.metrics != nil {
+		c.metrics.SetKnownChannelHashes(knownHashes)
 	}
 }
 

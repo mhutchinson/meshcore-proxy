@@ -16,12 +16,16 @@ import (
 
 // MessageEntry represents a persisted message frame in the ring buffer.
 type MessageEntry struct {
-	SeqID        uint64    `json:"seq_id"`
-	Timestamp    time.Time `json:"timestamp"`
-	Payload      []byte    `json:"payload"`
-	RXLogPayload []byte    `json:"-"`
-	RXLogHex     string    `json:"rx_log_hex,omitempty"`
+	SeqID             uint64    `json:"seq_id"`
+	Timestamp         time.Time `json:"timestamp"`
+	Payload           []byte    `json:"payload"`
+	RXLogPayload      []byte    `json:"-"`
+	RXLogHex          string    `json:"rx_log_hex,omitempty"`
+	OriginCursorGroup string    `json:"origin_cursor_group,omitempty"`
 }
+
+// EntryFilter reports whether a MessageEntry is eligible for delivery to a cursor group.
+type EntryFilter func(MessageEntry) bool
 
 // IsStoreableMessage returns true if the frame opcode should be stored in offline message history.
 func IsStoreableMessage(opcode byte) bool {
@@ -183,15 +187,26 @@ func (b *RingBuffer) AppendWithRXLog(payload []byte, rxLog []byte) error {
 // AppendWithRXLogSeq assigns the next sequence ID to payload and optional correlated 0x88 RX log frame,
 // commits it to memory and disk, triggers compaction if needed, and returns the assigned sequence ID.
 func (b *RingBuffer) AppendWithRXLogSeq(payload []byte, rxLog []byte) (uint64, error) {
+	return b.appendEntry(payload, rxLog, "")
+}
+
+// AppendEcho assigns the next sequence ID to a synthesized outbound echo payload tagged with
+// originCursorGroup, commits it to memory and disk, and returns the assigned sequence ID.
+func (b *RingBuffer) AppendEcho(payload []byte, originCursorGroup string) (uint64, error) {
+	return b.appendEntry(payload, nil, originCursorGroup)
+}
+
+func (b *RingBuffer) appendEntry(payload []byte, rxLog []byte, originCursorGroup string) (uint64, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
 	b.lastSeqID++
 	seqID := b.lastSeqID
 	entry := MessageEntry{
-		SeqID:     seqID,
-		Timestamp: time.Now().UTC(),
-		Payload:   bytes.Clone(payload),
+		SeqID:             seqID,
+		Timestamp:         time.Now().UTC(),
+		Payload:           bytes.Clone(payload),
+		OriginCursorGroup: originCursorGroup,
 	}
 	if len(rxLog) > 0 {
 		entry.RXLogPayload = bytes.Clone(rxLog)
@@ -311,6 +326,11 @@ func (b *RingBuffer) MessageCount() int {
 
 // HasUnread reports whether cursorGroup has unread messages available in the ring buffer.
 func (b *RingBuffer) HasUnread(cursorGroup string) bool {
+	return b.HasUnreadFiltered(cursorGroup, nil)
+}
+
+// HasUnreadFiltered reports whether cursorGroup has any unread message satisfying filter.
+func (b *RingBuffer) HasUnreadFiltered(cursorGroup string, filter EntryFilter) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
@@ -318,7 +338,29 @@ func (b *RingBuffer) HasUnread(cursorGroup string) bool {
 	if b.oldestSeqID > 0 && cursor < b.oldestSeqID-1 {
 		cursor = b.oldestSeqID - 1
 	}
-	return cursor < b.lastSeqID
+	if cursor >= b.lastSeqID || len(b.entries) == 0 {
+		return false
+	}
+	for i := range b.entries {
+		if b.entries[i].SeqID <= cursor {
+			continue
+		}
+		if filter == nil || filter(b.entries[i]) {
+			return true
+		}
+	}
+	return false
+}
+
+// AdvanceCursor monotonically advances and persists the cursor for cursorGroup
+// if seqID is strictly greater than the currently persisted cursor.
+func (b *RingBuffer) AdvanceCursor(cursorGroup string, seqID uint64) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if seqID <= b.cursors.GetCursor(cursorGroup) {
+		return nil
+	}
+	return b.cursors.SetCursor(cursorGroup, seqID)
 }
 
 // CursorStat represents the persisted sequence ID bookmark and unread lag for a cursor group.
@@ -407,6 +449,16 @@ func (b *RingBuffer) SyncNext(cursorGroup string, writeFn func(payload []byte) e
 // to writeFn outside b.mu, serialized per cursorGroup, and advances the cursor only after
 // writeFn returns nil.
 func (b *RingBuffer) SyncNextEntry(cursorGroup string, writeFn func(entry MessageEntry) error) error {
+	_, _, err := b.SyncNextEntryFiltered(cursorGroup, false, nil, writeFn)
+	return err
+}
+
+// SyncNextEntryFiltered delivers the next unread MessageEntry matching filter to writeFn
+// outside b.mu, serialized per cursorGroup. When deferAck is true, the entry is delivered
+// without advancing cursors.json (returning its SeqID and true so the caller can commit later
+// via AdvanceCursor). If only ineligible entries are skipped and no eligible entry remains,
+// the cursor is advanced past the skipped entries before delivering RESP_CODE_NO_MORE_MESSAGES.
+func (b *RingBuffer) SyncNextEntryFiltered(cursorGroup string, deferAck bool, filter EntryFilter, writeFn func(entry MessageEntry) error) (uint64, bool, error) {
 	gl := b.getGroupLock(cursorGroup)
 	gl.Lock()
 	defer gl.Unlock()
@@ -419,42 +471,60 @@ func (b *RingBuffer) SyncNextEntry(cursorGroup string, writeFn func(entry Messag
 
 	if cursor >= b.lastSeqID || len(b.entries) == 0 {
 		b.mu.Unlock()
-		return writeFn(MessageEntry{Payload: []byte{framing.RESP_CODE_NO_MORE_MESSAGES}})
+		return 0, false, writeFn(MessageEntry{Payload: []byte{framing.RESP_CODE_NO_MORE_MESSAGES}})
 	}
 
-	// Locate next unread entry (first entry with SeqID > cursor)
+	// Locate next eligible unread entry (first entry with SeqID > cursor satisfying filter)
 	var targetEntry *MessageEntry
+	var lastSkippedSeqID uint64
 	for i := range b.entries {
-		if b.entries[i].SeqID > cursor {
-			targetEntry = &b.entries[i]
-			break
+		if b.entries[i].SeqID <= cursor {
+			continue
 		}
+		if filter != nil && !filter(b.entries[i]) {
+			lastSkippedSeqID = b.entries[i].SeqID
+			continue
+		}
+		targetEntry = &b.entries[i]
+		break
 	}
 
 	if targetEntry == nil {
+		if lastSkippedSeqID > 0 {
+			if err := b.cursors.SetCursor(cursorGroup, lastSkippedSeqID); err != nil {
+				b.mu.Unlock()
+				return 0, false, err
+			}
+		}
 		b.mu.Unlock()
-		return writeFn(MessageEntry{Payload: []byte{framing.RESP_CODE_NO_MORE_MESSAGES}})
+		return 0, false, writeFn(MessageEntry{Payload: []byte{framing.RESP_CODE_NO_MORE_MESSAGES}})
 	}
 
 	entryCopy := MessageEntry{
-		SeqID:        targetEntry.SeqID,
-		Timestamp:    targetEntry.Timestamp,
-		Payload:      bytes.Clone(targetEntry.Payload),
-		RXLogPayload: bytes.Clone(targetEntry.RXLogPayload),
-		RXLogHex:     targetEntry.RXLogHex,
+		SeqID:             targetEntry.SeqID,
+		Timestamp:         targetEntry.Timestamp,
+		Payload:           bytes.Clone(targetEntry.Payload),
+		RXLogPayload:      bytes.Clone(targetEntry.RXLogPayload),
+		RXLogHex:          targetEntry.RXLogHex,
+		OriginCursorGroup: targetEntry.OriginCursorGroup,
 	}
 	b.mu.Unlock()
 
 	// Deliver to socket outside ring buffer lock
 	if err := writeFn(entryCopy); err != nil {
 		// Advance-on-write invariant: do not advance cursor on failure
-		return err
+		return 0, false, err
+	}
+
+	if deferAck {
+		return entryCopy.SeqID, true, nil
 	}
 
 	// Advance and persist cursor on successful write
 	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.cursors.SetCursor(cursorGroup, entryCopy.SeqID)
+	err := b.cursors.SetCursor(cursorGroup, entryCopy.SeqID)
+	b.mu.Unlock()
+	return entryCopy.SeqID, true, err
 }
 
 // Close flushes and closes the active messages log file.

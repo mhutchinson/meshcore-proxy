@@ -69,8 +69,14 @@ type downstreamDisconnectKey struct {
 
 // Registry records thread-safe Prometheus counters and latency histograms using only Go stdlib primitives.
 type Registry struct {
-	upstreamReconnects atomic.Uint64
-	storageErrors      atomic.Uint64
+	upstreamReconnects   atomic.Uint64
+	storageErrors        atomic.Uint64
+	outboundEchoesCh     atomic.Uint64
+	outboundEchoesDM     atomic.Uint64
+	sendAcksRouted       atomic.Uint64
+	sendAcksOrphaned     atomic.Uint64
+	channelCacheHits     atomic.Uint64
+	messagesDeduplicated atomic.Uint64
 
 	mu                    sync.RWMutex
 	upstreamCmds          map[upstreamCmdKey]uint64
@@ -146,6 +152,48 @@ func (r *Registry) IncStorageErrors() {
 		return
 	}
 	r.storageErrors.Add(1)
+}
+
+// IncOutboundEcho increments the synthesized outbound echo counter for "channel" or "dm".
+func (r *Registry) IncOutboundEcho(kind string) {
+	if r == nil {
+		return
+	}
+	switch kind {
+	case "channel":
+		r.outboundEchoesCh.Add(1)
+	case "dm":
+		r.outboundEchoesDM.Add(1)
+	}
+}
+
+// IncSendAck increments the PUSH_CODE_SEND_CONFIRMED (0x82) routing counter ("routed" or "orphaned").
+func (r *Registry) IncSendAck(outcome string) {
+	if r == nil {
+		return
+	}
+	switch outcome {
+	case "routed":
+		r.sendAcksRouted.Add(1)
+	case "orphaned":
+		r.sendAcksOrphaned.Add(1)
+	}
+}
+
+// IncChannelCacheHit increments the CMD_GET_CHANNEL (31) cache hit counter.
+func (r *Registry) IncChannelCacheHit() {
+	if r == nil {
+		return
+	}
+	r.channelCacheHits.Add(1)
+}
+
+// IncMessageDeduplicated increments the count of duplicate received messages skipped by the Harvester.
+func (r *Registry) IncMessageDeduplicated() {
+	if r == nil {
+		return
+	}
+	r.messagesDeduplicated.Add(1)
 }
 
 // RecordUpstreamCommand records an executed upstream command's outcome ("ok", "err", or "timeout") and duration.
@@ -645,6 +693,28 @@ func (r *Registry) WritePrometheus(w io.Writer, snap Snapshot) error {
 	buf.WriteString("# TYPE meshcore_harvested_messages_total counter\n")
 	fmt.Fprintf(&buf, "meshcore_harvested_messages_total{type=\"channel\"} %d\n", harvChannel)
 	fmt.Fprintf(&buf, "meshcore_harvested_messages_total{type=\"direct\"} %d\n", harvDirect)
+
+	// 17. meshcore_outbound_echoes_total
+	buf.WriteString("# HELP meshcore_outbound_echoes_total Total synthesized outbound message echoes committed to the ring buffer by kind.\n")
+	buf.WriteString("# TYPE meshcore_outbound_echoes_total counter\n")
+	fmt.Fprintf(&buf, "meshcore_outbound_echoes_total{kind=\"channel\"} %d\n", r.outboundEchoesCh.Load())
+	fmt.Fprintf(&buf, "meshcore_outbound_echoes_total{kind=\"dm\"} %d\n", r.outboundEchoesDM.Load())
+
+	// 18. meshcore_send_acks_total
+	buf.WriteString("# HELP meshcore_send_acks_total Total PUSH_CODE_SEND_CONFIRMED (0x82) delivery ACKs processed by routing outcome.\n")
+	buf.WriteString("# TYPE meshcore_send_acks_total counter\n")
+	fmt.Fprintf(&buf, "meshcore_send_acks_total{outcome=\"routed\"} %d\n", r.sendAcksRouted.Load())
+	fmt.Fprintf(&buf, "meshcore_send_acks_total{outcome=\"orphaned\"} %d\n", r.sendAcksOrphaned.Load())
+
+	// 19. meshcore_channel_cache_hits_total
+	buf.WriteString("# HELP meshcore_channel_cache_hits_total Total CMD_GET_CHANNEL (31) requests served from the upstream channel cache.\n")
+	buf.WriteString("# TYPE meshcore_channel_cache_hits_total counter\n")
+	fmt.Fprintf(&buf, "meshcore_channel_cache_hits_total %d\n", r.channelCacheHits.Load())
+
+	// 20. meshcore_messages_deduplicated_total
+	buf.WriteString("# HELP meshcore_messages_deduplicated_total Total duplicate received messages suppressed by the Harvester dedup window.\n")
+	buf.WriteString("# TYPE meshcore_messages_deduplicated_total counter\n")
+	fmt.Fprintf(&buf, "meshcore_messages_deduplicated_total %d\n", r.messagesDeduplicated.Load())
 
 	_, err := w.Write(buf.Bytes())
 	return err

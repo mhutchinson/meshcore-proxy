@@ -3,6 +3,7 @@ package buffer
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"os"
 	"path/filepath"
 	"strings"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/mhutchinson/meshcore-proxy/internal/framing"
 	"github.com/mhutchinson/meshcore-proxy/internal/metrics"
+	"github.com/mhutchinson/meshcore-proxy/internal/pathspool"
 )
 
 func countLines(t *testing.T, path string) int {
@@ -278,5 +280,132 @@ func TestHarvesterRecordsDirectAndChannelMetrics(t *testing.T) {
 	}
 	if !strings.Contains(out, `meshcore_harvested_messages_total{type="channel"} 3`) {
 		t.Fatalf("expected 3 channel harvested messages, got:\n%s", out)
+	}
+}
+
+func TestHarvesterDeduplicationAndCorrelatorOrdering(t *testing.T) {
+	ring, err := NewRingBuffer(t.TempDir(), 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ring.Close()
+
+	reg := metrics.NewRegistry()
+	corr := pathspool.NewRXCorrelator(32, 10*time.Second)
+
+	var nowMu sync.Mutex
+	curNow := time.Date(2026, 12, 29, 10, 0, 0, 0, time.UTC)
+	nowFn := func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return curNow
+	}
+	advanceNow := func(d time.Duration) {
+		nowMu.Lock()
+		curNow = curNow.Add(d)
+		nowMu.Unlock()
+	}
+
+	sub := &scriptedSubmitter{}
+	h := NewHarvester(sub, ring,
+		WithSweepInterval(0),
+		WithMetrics(reg),
+		WithRXCorrelator(corr),
+		WithDedupWindow(30*time.Second),
+		withNowFunc(nowFn),
+	)
+	defer h.Close()
+
+	// Stage 0x88 RX logs in order:
+	// 1) flood GRP_TXT snr=20
+	// 2) flood GRP_TXT snr=12 (duplicate message from second repeater)
+	// 3) flood GRP_TXT snr=28 (different message)
+	grpHdr := byte((framing.PAYLOAD_TYPE_GRP_TXT << 2) | framing.ROUTE_TYPE_FLOOD)
+	rx1 := []byte{framing.PUSH_CODE_LOG_RX_DATA, 20, 0xB0, grpHdr, 0x01, 0xAA, 0x01}
+	rx2 := []byte{framing.PUSH_CODE_LOG_RX_DATA, 12, 0xB2, grpHdr, 0x02, 0xBB, 0xCC, 0x01}
+	rx3 := []byte{framing.PUSH_CODE_LOG_RX_DATA, 28, 0xAE, grpHdr, 0x01, 0xDD, 0x02}
+	corr.StageRXLog(rx1)
+	corr.StageRXLog(rx2)
+	corr.StageRXLog(rx3)
+
+	// Channel V3 msg1 (snr=20, path_len=1) and duplicate V1 msg1 (path_len=2, same ch/ts/text), then V3 msg2 (snr=28)
+	chV3 := []byte{framing.RESP_CODE_CHANNEL_MSG_RECV_V3, 20, 0, 0, 0, 1, 0, 10, 0, 0, 0, 'H', 'e', 'y'}
+	chV1Dup := []byte{framing.RESP_CODE_CHANNEL_MSG_RECV, 0, 2, 0, 10, 0, 0, 0, 'H', 'e', 'y'}
+	chV3Next := []byte{framing.RESP_CODE_CHANNEL_MSG_RECV_V3, 28, 0, 0, 0, 1, 0, 11, 0, 0, 0, 'N', 'e', 'x', 't'}
+	sub.push(chV3)
+	sub.push(chV1Dup)
+	sub.push(chV3Next)
+
+	// Contact V3 (txt_type=2 with 4 extra bytes) and duplicate Contact V1
+	dmV3 := make([]byte, 22)
+	dmV3[0] = framing.RESP_CODE_CONTACT_MSG_RECV_V3
+	dmV3[1] = 16
+	copy(dmV3[4:10], []byte{1, 2, 3, 4, 5, 6})
+	dmV3[10] = 0x01
+	dmV3[11] = 2 // txt_type=2
+	binary.LittleEndian.PutUint32(dmV3[12:16], 999)
+	copy(dmV3[20:], "hi")
+
+	dmV1Dup := make([]byte, 19)
+	dmV1Dup[0] = framing.RESP_CODE_CONTACT_MSG_RECV
+	copy(dmV1Dup[1:7], []byte{1, 2, 3, 4, 5, 6})
+	dmV1Dup[7] = 0x03 // different path_len
+	dmV1Dup[8] = 2    // txt_type=2
+	binary.LittleEndian.PutUint32(dmV1Dup[9:13], 999)
+	copy(dmV1Dup[17:], "hi")
+
+	sub.push(dmV3)
+	sub.push(dmV1Dup)
+
+	h.Trigger()
+	waitFor(t, func() bool { return ring.MessageCount() == 3 }, "3 unique messages stored")
+	// Allow trailing duplicate check to complete
+	waitFor(t, func() bool {
+		var b bytes.Buffer
+		_ = reg.WritePrometheus(&b, metrics.Snapshot{})
+		return strings.Contains(b.String(), "meshcore_messages_deduplicated_total 2\n")
+	}, "2 deduplicated messages metric")
+
+	// Verify chV3Next (seq 2) correlated with rx3 (snr=28, path=[0xDD]), NOT stale rx2!
+	var e1, e2 MessageEntry
+	_ = ring.SyncNextEntry("test", func(e MessageEntry) error { e1 = e; return nil })
+	_ = ring.SyncNextEntry("test", func(e MessageEntry) error { e2 = e; return nil })
+	if !bytes.Equal(e1.RXLogPayload, rx1) {
+		t.Fatalf("expected e1 rx1, got %x", e1.RXLogPayload)
+	}
+	if !bytes.Equal(e2.RXLogPayload, rx3) {
+		t.Fatalf("correlator drifted out of sync on duplicate! expected e2 rx3 (%x), got %x", rx3, e2.RXLogPayload)
+	}
+
+	// Advance past dedup window (31s): same message is now accepted again
+	advanceNow(31 * time.Second)
+	sub.push(chV3)
+	h.Trigger()
+	waitFor(t, func() bool { return ring.MessageCount() == 4 }, "expired dedup allows re-ingest")
+}
+
+func TestHarvesterDedupCacheBounded512(t *testing.T) {
+	ring, err := NewRingBuffer(t.TempDir(), 600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ring.Close()
+
+	sub := &scriptedSubmitter{}
+	h := NewHarvester(sub, ring, WithSweepInterval(0), WithDedupWindow(time.Minute))
+	_ = h.Close()
+
+	for i := 0; i < 600; i++ {
+		msg := make([]byte, 13)
+		msg[0] = framing.RESP_CODE_CHANNEL_MSG_RECV_V3
+		binary.LittleEndian.PutUint32(msg[7:11], uint32(i))
+		binary.LittleEndian.PutUint16(msg[11:13], uint16(i))
+		if h.isDuplicate(msg) {
+			t.Fatalf("unexpected duplicate for unique message %d", i)
+		}
+	}
+
+	if len(h.dedupCache) != maxDedupEntries {
+		t.Fatalf("expected dedup cache bounded at %d, got %d", maxDedupEntries, len(h.dedupCache))
 	}
 }

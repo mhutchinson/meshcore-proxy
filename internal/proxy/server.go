@@ -3,6 +3,7 @@ package proxy
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/hex"
 	"fmt"
 	"log/slog"
@@ -22,6 +23,14 @@ const defaultClientWriteTimeout = 5 * time.Second
 
 // maxConcurrentAdvertHarvests bounds background CMD_GET_ADVERT_PATH queries triggered by advert pushes.
 const maxConcurrentAdvertHarvests = 4
+
+// maxPendingACKs caps the in-memory ACK CRC -> session routing table.
+const maxPendingACKs = 512
+
+type ackRouteEntry struct {
+	sessionID uint64
+	expiresAt time.Time
+}
 
 // ServerOption configures optional Server parameters.
 type ServerOption func(*Server)
@@ -66,8 +75,10 @@ type Server struct {
 	pathStore    *pathspool.PathStore
 	correlator   *pathspool.RXCorrelator
 	metrics      *metrics.Registry
-	writeTimeout time.Duration
-	advertSem    chan struct{}
+	writeTimeout           time.Duration
+	advertSem              chan struct{}
+	hasChannelEchoListener bool
+	hasDMEchoListener      bool
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -80,6 +91,9 @@ type Server struct {
 	sessionsMu sync.Mutex
 	sessions   map[uint64]*Session
 	nextSessID atomic.Uint64
+
+	ackMu       sync.Mutex
+	pendingACKs map[uint32]ackRouteEntry
 }
 
 // NewServer creates and initializes a multi-port proxy Server.
@@ -98,6 +112,7 @@ func NewServer(cfg *Config, u *upstream.Client, b *buffer.RingBuffer, h *buffer.
 		cancel:       cancel,
 		listeners:    make(map[string]net.Listener),
 		sessions:     make(map[uint64]*Session),
+		pendingACKs:  make(map[uint32]ackRouteEntry),
 	}
 
 	for _, opt := range opts {
@@ -121,6 +136,16 @@ func NewServer(cfg *Config, u *upstream.Client, b *buffer.RingBuffer, h *buffer.
 			return nil, fmt.Errorf("initializing path store: %w", err)
 		}
 		s.pathStore = ps
+	}
+
+	for _, lCfg := range cfg.Listeners {
+		switch lCfg.EffectiveEchoOutbound() {
+		case EchoOutboundChannels:
+			s.hasChannelEchoListener = true
+		case EchoOutboundAll:
+			s.hasChannelEchoListener = true
+			s.hasDMEchoListener = true
+		}
 	}
 
 	for _, lCfg := range cfg.Listeners {
@@ -311,6 +336,10 @@ func (s *Server) HandleUpstreamPush(payload []byte) {
 		}
 		return
 	}
+	if opcode == framing.PUSH_CODE_SEND_CONFIRMED {
+		s.routeSendConfirmed(payload)
+		return
+	}
 
 	switch opcode {
 	case framing.PUSH_CODE_LOG_RX_DATA:
@@ -403,6 +432,91 @@ func (s *Server) broadcastPush(payload []byte) {
 	}
 }
 
+func (s *Server) registerAckRoute(ackCRC uint32, sessionID uint64, ttl time.Duration) {
+	now := time.Now()
+	s.ackMu.Lock()
+	defer s.ackMu.Unlock()
+	if s.pendingACKs == nil {
+		s.pendingACKs = make(map[uint32]ackRouteEntry)
+	}
+	for k, e := range s.pendingACKs {
+		if !now.Before(e.expiresAt) {
+			delete(s.pendingACKs, k)
+		}
+	}
+	if _, exists := s.pendingACKs[ackCRC]; !exists && len(s.pendingACKs) >= maxPendingACKs {
+		var oldestKey uint32
+		var oldestExp time.Time
+		first := true
+		for k, e := range s.pendingACKs {
+			if first || e.expiresAt.Before(oldestExp) {
+				oldestKey = k
+				oldestExp = e.expiresAt
+				first = false
+			}
+		}
+		if !first {
+			delete(s.pendingACKs, oldestKey)
+		}
+	}
+	s.pendingACKs[ackCRC] = ackRouteEntry{
+		sessionID: sessionID,
+		expiresAt: now.Add(ttl),
+	}
+}
+
+func (s *Server) lookupAndConsumeAckRoute(ackCRC uint32) (uint64, bool) {
+	now := time.Now()
+	s.ackMu.Lock()
+	defer s.ackMu.Unlock()
+	if s.pendingACKs == nil {
+		return 0, false
+	}
+	for k, e := range s.pendingACKs {
+		if !now.Before(e.expiresAt) {
+			delete(s.pendingACKs, k)
+		}
+	}
+	entry, ok := s.pendingACKs[ackCRC]
+	if !ok {
+		return 0, false
+	}
+	delete(s.pendingACKs, ackCRC)
+	return entry.sessionID, true
+}
+
+func (s *Server) routeSendConfirmed(payload []byte) {
+	if len(payload) < 5 {
+		if s.metrics != nil {
+			s.metrics.IncSendAck("orphaned")
+		}
+		return
+	}
+	ackCRC := binary.LittleEndian.Uint32(payload[1:5])
+	sessID, ok := s.lookupAndConsumeAckRoute(ackCRC)
+	if !ok {
+		if s.metrics != nil {
+			s.metrics.IncSendAck("orphaned")
+		}
+		return
+	}
+
+	s.sessionsMu.Lock()
+	sess := s.sessions[sessID]
+	s.sessionsMu.Unlock()
+	if sess == nil {
+		if s.metrics != nil {
+			s.metrics.IncSendAck("orphaned")
+		}
+		return
+	}
+
+	sess.EnqueuePush(payload)
+	if s.metrics != nil {
+		s.metrics.IncSendAck("routed")
+	}
+}
+
 // NotifyClientsWithUnread synthesizes PUSH_CODE_MSG_WAITING (0x83) notifications
 // strictly to clients whose assigned cursor group contains unread messages.
 func (s *Server) NotifyClientsWithUnread() {
@@ -418,7 +532,7 @@ func (s *Server) NotifyClientsWithUnread() {
 	s.sessionsMu.Unlock()
 
 	for _, sess := range sessions {
-		if s.buffer.HasUnread(sess.cursorGroup) {
+		if s.buffer.HasUnreadFiltered(sess.cursorGroup, sess.entryFilter) {
 			sess.EnqueuePush([]byte{framing.PUSH_CODE_MSG_WAITING})
 		}
 	}

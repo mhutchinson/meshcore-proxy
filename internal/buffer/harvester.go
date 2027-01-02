@@ -54,6 +54,25 @@ func WithMetrics(m *metrics.Registry) HarvesterOption {
 	}
 }
 
+// WithDedupWindow enables received message deduplication within window d (d <= 0 disables).
+func WithDedupWindow(d time.Duration) HarvesterOption {
+	return func(h *Harvester) {
+		h.dedupWindow = d
+	}
+}
+
+func withNowFunc(fn func() time.Time) HarvesterOption {
+	return func(h *Harvester) {
+		h.nowFn = fn
+	}
+}
+
+const maxDedupEntries = 512
+
+type dedupEntry struct {
+	expiresAt time.Time
+}
+
 // Harvester runs an autonomous background drain loop triggered by PUSH_CODE_MSG_WAITING (0x83)
 // or upstream reconnection events, draining physical radio SRAM into the durable RingBuffer.
 type Harvester struct {
@@ -72,6 +91,9 @@ type Harvester struct {
 	onMessagesAvailable func()
 	onStorageError      func(err error)
 	sweepInterval       time.Duration
+	dedupWindow         time.Duration
+	dedupCache          map[string]dedupEntry
+	nowFn               func() time.Time
 }
 
 // NewHarvester creates and starts an Autonomous Queue Harvester.
@@ -85,6 +107,8 @@ func NewHarvester(submitter upstream.UpstreamSubmitter, ring *RingBuffer, opts .
 		cancel:    cancel,
 
 		sweepInterval: DefaultSweepInterval,
+		dedupCache:    make(map[string]dedupEntry),
+		nowFn:         time.Now,
 	}
 
 	for _, opt := range opts {
@@ -173,10 +197,13 @@ func (h *Harvester) drainLoop() {
 			if h.correlator != nil {
 				rxLog = h.correlator.MatchMessage(resp)
 			}
-			seqID, err := h.ring.AppendWithRXLogSeq(resp, rxLog)
-			// The entry is retained in memory even when the disk write fails (the radio has
-			// already popped it), so clients can still read it; surface the failure loudly.
-			harvestedCount++
+			if h.isDuplicate(resp) {
+				if h.metrics != nil {
+					h.metrics.IncMessageDeduplicated()
+				}
+				slog.Debug("suppressed duplicate received message", "opcode", opcode)
+				continue
+			}
 			if h.metrics != nil {
 				switch opcode {
 				case framing.RESP_CODE_CONTACT_MSG_RECV, framing.RESP_CODE_CONTACT_MSG_RECV_V3:
@@ -185,6 +212,10 @@ func (h *Harvester) drainLoop() {
 					h.metrics.IncHarvestedMessage("channel")
 				}
 			}
+			seqID, err := h.ring.AppendWithRXLogSeq(resp, rxLog)
+			// The entry is retained in memory even when the disk write fails (the radio has
+			// already popped it), so clients can still read it; surface the failure loudly.
+			harvestedCount++
 			if err != nil {
 				slog.Error("failed to persist harvested message", "seq_id", seqID, "opcode", opcode, "error", err)
 				if h.onStorageError != nil {
@@ -210,4 +241,113 @@ func (h *Harvester) Close() error {
 	h.cancel()
 	h.wg.Wait()
 	return nil
+}
+
+func (h *Harvester) isDuplicate(resp []byte) bool {
+	if h.dedupWindow <= 0 {
+		return false
+	}
+	key, ok := messageDedupKey(resp)
+	if !ok {
+		return false
+	}
+	now := time.Now()
+	if h.nowFn != nil {
+		now = h.nowFn()
+	}
+
+	for k, e := range h.dedupCache {
+		if !now.Before(e.expiresAt) {
+			delete(h.dedupCache, k)
+		}
+	}
+	if _, exists := h.dedupCache[key]; exists {
+		return true
+	}
+
+	if len(h.dedupCache) >= maxDedupEntries {
+		var oldestKey string
+		var oldestTime time.Time
+		first := true
+		for k, e := range h.dedupCache {
+			if first || e.expiresAt.Before(oldestTime) {
+				oldestKey = k
+				oldestTime = e.expiresAt
+				first = false
+			}
+		}
+		if !first {
+			delete(h.dedupCache, oldestKey)
+		}
+	}
+	h.dedupCache[key] = dedupEntry{expiresAt: now.Add(h.dedupWindow)}
+	return false
+}
+
+func messageDedupKey(resp []byte) (string, bool) {
+	if len(resp) == 0 {
+		return "", false
+	}
+	switch resp[0] {
+	case framing.RESP_CODE_CONTACT_MSG_RECV:
+		if len(resp) < 13 {
+			return "", false
+		}
+		txtType := resp[8]
+		textOff := 13
+		if txtType == 2 {
+			if len(resp) < 17 {
+				return "", false
+			}
+			textOff = 17
+		}
+		return buildContactDedupKey(resp[1:7], txtType, resp[9:13], resp[textOff:]), true
+
+	case framing.RESP_CODE_CONTACT_MSG_RECV_V3:
+		if len(resp) < 16 {
+			return "", false
+		}
+		txtType := resp[11]
+		textOff := 16
+		if txtType == 2 {
+			if len(resp) < 20 {
+				return "", false
+			}
+			textOff = 20
+		}
+		return buildContactDedupKey(resp[4:10], txtType, resp[12:16], resp[textOff:]), true
+
+	case framing.RESP_CODE_CHANNEL_MSG_RECV:
+		if len(resp) < 8 {
+			return "", false
+		}
+		return buildChannelDedupKey(resp[1], resp[3], resp[4:8], resp[8:]), true
+
+	case framing.RESP_CODE_CHANNEL_MSG_RECV_V3:
+		if len(resp) < 11 {
+			return "", false
+		}
+		return buildChannelDedupKey(resp[4], resp[6], resp[7:11], resp[11:]), true
+
+	default:
+		return "", false
+	}
+}
+
+func buildContactDedupKey(pubKeyPrefix6 []byte, txtType byte, ts4 []byte, text []byte) string {
+	buf := make([]byte, 0, 12+len(text))
+	buf = append(buf, 'C')
+	buf = append(buf, pubKeyPrefix6[:6]...)
+	buf = append(buf, txtType)
+	buf = append(buf, ts4[:4]...)
+	buf = append(buf, text...)
+	return string(buf)
+}
+
+func buildChannelDedupKey(ch byte, txtType byte, ts4 []byte, text []byte) string {
+	buf := make([]byte, 0, 7+len(text))
+	buf = append(buf, 'H', ch, txtType)
+	buf = append(buf, ts4[:4]...)
+	buf = append(buf, text...)
+	return string(buf)
 }

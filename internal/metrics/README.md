@@ -38,6 +38,10 @@ By implementing Prometheus text exposition format (`v0.0.4`) and JSON health res
   - `meshcore_cursor_unread_messages{cursor_group}` (gauge): unread message lag per cursor group.
   - `meshcore_path_store_contacts` (gauge): number of contact advert paths cached in `paths.json`.
   - `meshcore_advert_path_queries_total{result}` (counter): `CMD_GET_ADVERT_PATH` (`42`) cache lookups (`hit` vs `miss`).
+  - `meshcore_outbound_echoes_total{kind}` (counter): synthesized outbound message echoes committed to the ring buffer (`channel` vs `dm`).
+  - `meshcore_send_acks_total{outcome}` (counter): `PUSH_CODE_SEND_CONFIRMED` (`0x82`) delivery ACKs processed by routing outcome (`routed` vs `orphaned`).
+  - `meshcore_channel_cache_hits_total` (counter): `CMD_GET_CHANNEL` (`31`) requests served from the upstream channel cache.
+  - `meshcore_messages_deduplicated_total` (counter): duplicate received messages suppressed by the Harvester `dedup_window`.
 
 ### 1.2 Health & Readiness Probes (`GET /healthz`, `GET /readyz`)
 - **`GET /healthz` (Liveness)**: Always returns `200 OK` with JSON `{"status":"ok","upstream_connected":<bool>,"ring_buffer_head":<uint64>,"cached_paths":<int>}` once the proxy listeners and HTTP server are bound. Used by Docker `HEALTHCHECK` via `meshcore-proxy --healthcheck <url>`.

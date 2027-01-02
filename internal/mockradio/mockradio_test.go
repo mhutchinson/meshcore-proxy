@@ -2,6 +2,7 @@ package mockradio
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"net"
 	"sync"
@@ -339,8 +340,17 @@ func TestOutboundMessagesAndOpcodeRecording(t *testing.T) {
 		t.Fatalf("WriteClientFrame CMD_SEND_TXT_MSG failed: %v", err)
 	}
 	resp, err := framing.ReadRadioFrame(c)
-	if err != nil || resp[0] != framing.RESP_CODE_SENT {
-		t.Fatalf("expected RESP_CODE_SENT, got %v, err %v", resp, err)
+	if err != nil || len(resp) != 10 || resp[0] != framing.RESP_CODE_SENT {
+		t.Fatalf("expected 10-byte RESP_CODE_SENT, got %v, err %v", resp, err)
+	}
+	if resp[1] != 0 {
+		t.Fatalf("expected is_flood=0, got %d", resp[1])
+	}
+	if tag := binary.LittleEndian.Uint32(resp[2:6]); tag == 0 {
+		t.Fatalf("expected non-zero tag_or_ack")
+	}
+	if timeoutMS := binary.LittleEndian.Uint32(resp[6:10]); timeoutMS != 5000 {
+		t.Fatalf("expected est_timeout_ms=5000, got %d", timeoutMS)
 	}
 
 	chanTxtCmd := []byte{framing.CMD_SEND_CHANNEL_TXT_MSG, 0x02, 'B', 'y', 'e'}
@@ -348,8 +358,8 @@ func TestOutboundMessagesAndOpcodeRecording(t *testing.T) {
 		t.Fatalf("WriteClientFrame CMD_SEND_CHANNEL_TXT_MSG failed: %v", err)
 	}
 	resp, err = framing.ReadRadioFrame(c)
-	if err != nil || resp[0] != framing.RESP_CODE_SENT {
-		t.Fatalf("expected RESP_CODE_SENT, got %v, err %v", resp, err)
+	if err != nil || len(resp) != 1 || resp[0] != framing.RESP_CODE_OK {
+		t.Fatalf("expected 1-byte RESP_CODE_OK, got %v, err %v", resp, err)
 	}
 
 	sent := server.SentMessages()
@@ -571,5 +581,49 @@ func TestChannelGetAndSet(t *testing.T) {
 	errResp, err := framing.ReadRadioFrame(c)
 	if err != nil || errResp[0] != framing.RESP_CODE_ERR || len(errResp) < 2 || errResp[1] != framing.ERR_CODE_NOT_FOUND {
 		t.Fatalf("expected ERR_CODE_NOT_FOUND for slot 8, got %v, err %v", errResp, err)
+	}
+}
+
+func TestSelfInfoNodeNameAtOffset58(t *testing.T) {
+	server, err := New()
+	if err != nil {
+		t.Fatalf("failed to create server: %v", err)
+	}
+	defer server.Close()
+
+	c, err := net.Dial("tcp", server.Addr().String())
+	if err != nil {
+		t.Fatalf("dial failed: %v", err)
+	}
+	defer c.Close()
+
+	if err := framing.WriteClientFrame(c, []byte{framing.CMD_APP_START}); err != nil {
+		t.Fatalf("write CMD_APP_START failed: %v", err)
+	}
+	selfInfo, err := framing.ReadRadioFrame(c)
+	if err != nil || len(selfInfo) < 59 || selfInfo[0] != framing.RESP_CODE_SELF_INFO {
+		t.Fatalf("expected >=59 byte RESP_CODE_SELF_INFO, got %v, err %v", selfInfo, err)
+	}
+	if string(selfInfo[58:]) != "MOCK-RADIO" {
+		t.Fatalf("expected node_name 'MOCK-RADIO' at offset 58, got %q", selfInfo[58:])
+	}
+
+	if err := framing.WriteClientFrame(c, append([]byte{framing.CMD_SET_ADVERT_NAME}, []byte("MyNode")...)); err != nil {
+		t.Fatalf("write CMD_SET_ADVERT_NAME failed: %v", err)
+	}
+	okResp, err := framing.ReadRadioFrame(c)
+	if err != nil || okResp[0] != framing.RESP_CODE_OK {
+		t.Fatalf("expected RESP_CODE_OK, got %v, err %v", okResp, err)
+	}
+
+	if err := framing.WriteClientFrame(c, []byte{framing.CMD_APP_START}); err != nil {
+		t.Fatalf("write CMD_APP_START failed: %v", err)
+	}
+	updated, err := framing.ReadRadioFrame(c)
+	if err != nil || len(updated) != 58+len("MyNode") {
+		t.Fatalf("expected %d byte RESP_CODE_SELF_INFO, got len=%d err=%v", 58+len("MyNode"), len(updated), err)
+	}
+	if string(updated[58:]) != "MyNode" {
+		t.Fatalf("expected updated node_name 'MyNode' at offset 58, got %q", updated[58:])
 	}
 }

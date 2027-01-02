@@ -9,6 +9,8 @@ storage:
   # Use "/data" inside Docker, or a local directory such as "/var/lib/meshcore-proxy" when running natively.
   dir: "/data"
   ring_buffer_capacity: 5000
+  # Optional received message deduplication window (e.g. "30s"). Default "0s" (disabled).
+  # dedup_window: "0s"
 
 logging:
   level: "info"   # debug, info, warn, error
@@ -25,11 +27,17 @@ listeners:
   # Use "chat" for shared/restricted phones, or "operator"/"admin" (with
   # allow_private_key_export: false and allow_factory_reset: false) for a primary owner
   # phone that needs channel or radio management.
+  # echo_outbound (default: "none") mirrors outbound messages sent by other cursor groups
+  # into this listener's ring buffer view ("none", "channels", or "all").
+  # deferred_cursor_ack (default: true) commits cursor progress on the next client frame
+  # for at-least-once delivery across mid-sync disconnects.
   - name: "phone-chat"
     role: "chat"
     bind: "0.0.0.0:5000"
     cursor_group: "phone"
     replay_rx_log_on_sync: true
+    echo_outbound: "none"
+    deferred_cursor_ack: true
 
   # Use "operator" for Home Assistant (meshcore-ha): permits contact/time sync and channel updates
   # while blocking admin-only operations (reboot, private key import/export, factory reset).
